@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build @vcffig/svg-core
+        run: |
+          npm --prefix packages/svg-core ci || npm --prefix packages/svg-core install
+          npm --prefix packages/svg-core run build
+
+      - name: Build @vcffig/vcf-core
+        run: |
+          npm --prefix packages/vcf-core ci || npm --prefix packages/vcf-core install
+          npm --prefix packages/vcf-core run build
+
+      - name: Install & test vcf-fig CLI
+        run: |
+          npm --prefix packages/vcf-fig ci || npm --prefix packages/vcf-fig install
+          node packages/vcf-fig/bin/vcf-fig.mjs render web/public/samples/clinvar_brca1_grch37.vcf.bgz \
+            --gene BRCA1 --assembly GRCh37 --consequences pathogenic \
+            --mode density --intron-scale compressed --width 89mm \
+            --out /tmp/ci_brca1.svg --preview /tmp/ci_brca1.png --report json
+          test -s /tmp/ci_brca1.svg
+          test -s /tmp/ci_brca1.png
+          ! grep -q "<clipPath" /tmp/ci_brca1.svg
+
+      - name: Build web app & assert zero WASM artifacts
+        run: |
+          npm --prefix web ci || npm --prefix web install
+          npm --prefix web run build
+          test -z "$(find web/dist -name '*.wasm')"

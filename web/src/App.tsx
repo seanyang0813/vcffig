@@ -1,0 +1,985 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  contigsMatch,
+  findGeneOverlappingRegion,
+  listBuiltinGenes,
+  lookupCanonicalGene,
+  parseRegionString,
+  suggestSimilarGenes,
+  type AssemblyId,
+  type CanonicalGeneModel,
+} from '@vcffig/svg-core';
+import {
+  CATEGORY_META,
+  exportVariantsToCsv,
+  exportVariantsToVcf,
+  filterVisualVariants,
+  parseGff3GeneModels,
+  parseLocalVcfFile,
+  type AfBucketId,
+  type GeneModel,
+  type ImpactCategory,
+  type LocalVcfParseResult,
+  type VisualVariant,
+} from '@vcffig/vcf-core';
+import {
+  AlleleFrequencySpectrum,
+  ConsequenceBreakdownBar,
+  GeneExonTrack,
+  GenotypeHaplotypeStrip,
+  VariantLollipopTrack,
+} from '@vcffig/vcf-core/react';
+import { LocalTabixVcfReader } from './lib/localTabix';
+import { PublicationSvgPanel } from './components/PublicationSvgPanel';
+
+interface ShowcaseSample {
+  id: string;
+  label: string;
+  vcfUrl: string;
+  tbiUrl: string;
+  assembly: AssemblyId;
+  gene: string;
+  contig: string;
+  start: number;
+  end: number;
+}
+
+const SHOWCASE_SAMPLES: ShowcaseSample[] = [
+  {
+    id: 'clinvar-brca1',
+    label: 'ClinVar BRCA1 (GRCh37 · 884 KB)',
+    vcfUrl: './samples/clinvar_brca1_grch37.vcf.bgz',
+    tbiUrl: './samples/clinvar_brca1_grch37.vcf.bgz.tbi',
+    assembly: 'GRCh37',
+    gene: 'BRCA1',
+    contig: '17',
+    start: 41193653,
+    end: 41281493,
+  },
+  {
+    id: 'clinvar-tp53',
+    label: 'ClinVar TP53 (GRCh37 · 266 KB)',
+    vcfUrl: './samples/clinvar_tp53_grch37.vcf.bgz',
+    tbiUrl: './samples/clinvar_tp53_grch37.vcf.bgz.tbi',
+    assembly: 'GRCh37',
+    gene: 'TP53',
+    contig: '17',
+    start: 7565096,
+    end: 7590856,
+  },
+  {
+    id: '1kgp3-chek2',
+    label: '1000G CHEK2 · 100 Samples (GRCh37 · 48 KB)',
+    vcfUrl: './samples/1kgp3_chek2_100s_grch37.vcf.bgz',
+    tbiUrl: './samples/1kgp3_chek2_100s_grch37.vcf.bgz.tbi',
+    assembly: 'GRCh37',
+    gene: 'CHEK2',
+    contig: '22',
+    start: 29083731,
+    end: 29137822,
+  },
+];
+
+const UNINDEXED_WARN_BYTES = 150 * 1024 * 1024;
+
+function toWidgetGeneModel(g: CanonicalGeneModel): GeneModel {
+  return {
+    symbol: g.symbol,
+    transcript: g.transcript,
+    assembly: g.assembly,
+    contig: g.contig,
+    strand: g.strand,
+    cdsStart: g.cdsStart,
+    cdsEnd: g.cdsEnd,
+    exons: g.exons,
+  };
+}
+
+async function fetchEnsemblGene(symbol: string, assembly: AssemblyId): Promise<GeneModel | null> {
+  if (assembly === 'custom') return null;
+  const host = assembly === 'GRCh37' ? 'https://grch37.rest.ensembl.org' : 'https://rest.ensembl.org';
+  const species = assembly === 'mm39' ? 'mus_musculus' : 'homo_sapiens';
+  try {
+    const res = await fetch(`${host}/lookup/symbol/${species}/${encodeURIComponent(symbol)}?expand=1`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const transcripts = Array.isArray(data.Transcript) ? data.Transcript : [];
+    const canonical =
+      transcripts.find((t: { is_canonical?: number }) => t.is_canonical === 1) ?? transcripts[0];
+    if (!canonical || !Array.isArray(canonical.Exon)) return null;
+    const exons: Array<[number, number]> = canonical.Exon.map((e: { start: number; end: number }) => [
+      e.start,
+      e.end,
+    ]).sort((a: [number, number], b: [number, number]) => a[0] - b[0]);
+    const cdsStart = canonical.Translation?.start;
+    const cdsEnd = canonical.Translation?.end;
+    return {
+      symbol: data.display_name || symbol.toUpperCase(),
+      transcript: canonical.id || 'canonical',
+      assembly,
+      contig: String(data.seq_region_name || ''),
+      strand: data.strand === -1 ? -1 : 1,
+      cdsStart,
+      cdsEnd,
+      exons,
+    };
+  } catch {
+    return null;
+  }
+}
+
+type SortKey = 'pos' | 'af' | 'category';
+
+export function App() {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const gffInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [dragging, setDragging] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [warnMsg, setWarnMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Active data source (either indexed .vcf.gz+.tbi or unindexed parsed .vcf/.vcf.gz)
+  const [sourceName, setSourceName] = useState<string>('');
+  const [activeSampleId, setActiveSampleId] = useState<string | null>(null);
+  const [tabixHandle, setTabixHandle] = useState<LocalTabixVcfReader | null>(null);
+  const [localParsed, setLocalParsed] = useState<LocalVcfParseResult | null>(null);
+
+  // Genomic window & gene state
+  const [assembly, setAssembly] = useState<AssemblyId>('GRCh38');
+  const [contig, setContig] = useState<string>('17');
+  const [regionStart, setRegionStart] = useState<number>(41193653);
+  const [regionEnd, setRegionEnd] = useState<number>(41281493);
+  const [initialBounds, setInitialBounds] = useState<{ start: number; end: number }>({
+    start: 41193653,
+    end: 41281493,
+  });
+  const [geneQuery, setGeneQuery] = useState<string>('BRCA1');
+  const [activeGene, setActiveGene] = useState<GeneModel | undefined>(undefined);
+  const [customGenes, setCustomGenes] = useState<GeneModel[]>([]);
+
+  // Variants & genotypes in current window
+  const [variants, setVariants] = useState<VisualVariant[]>([]);
+  const [sampleNames, setSampleNames] = useState<string[]>([]);
+  const [genotypesByIndex, setGenotypesByIndex] = useState<Map<number, string[]> | undefined>(undefined);
+  const [selectedVariant, setSelectedVariant] = useState<VisualVariant | null>(null);
+
+  // Filters & sorting for table + interactive tracks
+  const [afBucket, setAfBucket] = useState<AfBucketId>('all');
+  const [categoryFilter, setCategoryFilter] = useState<ImpactCategory | 'all'>('all');
+  const [passOnly, setPassOnly] = useState<boolean>(false);
+  const [tableSearch, setTableSearch] = useState<string>('');
+  const [sortKey, setSortKey] = useState<SortKey>('pos');
+  const [sortAsc, setSortAsc] = useState<boolean>(true);
+
+  // Modals
+  const [showSvgModal, setShowSvgModal] = useState<boolean>(false);
+  const [showCliModal, setShowCliModal] = useState<boolean>(false);
+
+  const builtinGeneList = useMemo(() => listBuiltinGenes(assembly), [assembly]);
+
+  const loadWindowFromTabix = useCallback(
+    async (handle: LocalTabixVcfReader, targetContig: string, start: number, end: number) => {
+      setLoading(true);
+      setErrorMsg(null);
+      try {
+        const resolvedContig = handle.resolveContig(targetContig);
+        const res = await handle.queryRegion(resolvedContig, start, end, { maxVariants: 50000 });
+        setContig(resolvedContig);
+        setRegionStart(start);
+        setRegionEnd(end);
+        setVariants(res.variants);
+        setSampleNames(handle.sampleNames);
+        setGenotypesByIndex(res.genotypesByIndex);
+        setSelectedVariant(res.variants[0] ?? null);
+        setStatusMsg(
+          `Loaded ${res.variants.length.toLocaleString()} variants in ${resolvedContig}:${start.toLocaleString()}–${end.toLocaleString()} (${res.elapsedMs.toFixed(0)} ms · 0 bytes uploaded)`
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
+
+  const applyWindowToLocalParsed = useCallback(
+    (parsed: LocalVcfParseResult, targetContig: string, start: number, end: number) => {
+      const inWin = parsed.variants.filter(
+        (v) => contigsMatch(v.contig, targetContig) && v.pos >= start && v.pos <= end
+      );
+      setContig(targetContig);
+      setRegionStart(start);
+      setRegionEnd(end);
+      setVariants(inWin);
+      setSampleNames(parsed.sampleNames);
+      setGenotypesByIndex(parsed.genotypesByIndex);
+      setSelectedVariant(inWin[0] ?? null);
+      setStatusMsg(
+        `Showing ${inWin.length.toLocaleString()} / ${parsed.variants.length.toLocaleString()} local variants in ${targetContig}:${start.toLocaleString()}–${end.toLocaleString()} (0 bytes uploaded)`
+      );
+    },
+    []
+  );
+
+  const handleLoadShowcase = useCallback(
+    async (sample: ShowcaseSample) => {
+      setLoading(true);
+      setErrorMsg(null);
+      setWarnMsg(null);
+      setActiveSampleId(sample.id);
+      try {
+        const [vcfRes, tbiRes] = await Promise.all([fetch(sample.vcfUrl), fetch(sample.tbiUrl)]);
+        if (!vcfRes.ok || !tbiRes.ok) {
+          throw new Error(`Could not fetch sample ${sample.label} (${vcfRes.status}/${tbiRes.status})`);
+        }
+        const [vcfBlob, tbiBlob] = await Promise.all([vcfRes.blob(), tbiRes.blob()]);
+        const vcfFile = new File([vcfBlob], sample.vcfUrl.split('/').pop() || 'sample.vcf.gz');
+        const tbiFile = new File([tbiBlob], sample.tbiUrl.split('/').pop() || 'sample.vcf.gz.tbi');
+
+        const handle = await LocalTabixVcfReader.open(vcfFile, tbiFile);
+        setTabixHandle(handle);
+        setLocalParsed(null);
+        setSourceName(vcfFile.name);
+        setAssembly(sample.assembly);
+        setGeneQuery(sample.gene);
+        const found = lookupCanonicalGene(sample.gene, sample.assembly);
+        setActiveGene(found ? toWidgetGeneModel(found) : undefined);
+        setInitialBounds({ start: sample.start, end: sample.end });
+        await loadWindowFromTabix(handle, sample.contig, sample.start, sample.end);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      }
+    },
+    [loadWindowFromTabix]
+  );
+
+  // Auto-load ClinVar BRCA1 on first open so users see a live working figure immediately
+  useEffect(() => {
+    void handleLoadShowcase(SHOWCASE_SAMPLES[0]);
+  }, [handleLoadShowcase]);
+
+  const handleFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      setErrorMsg(null);
+      setWarnMsg(null);
+
+      // Handle optional .gff3 files
+      const gffFile = files.find((f) => /\.(gff3?|gff\.txt)$/i.test(f.name));
+      if (gffFile) {
+        const text = await gffFile.text();
+        const parsedGenes = parseGff3GeneModels(text);
+        if (parsedGenes.length > 0) {
+          setCustomGenes(parsedGenes);
+          setStatusMsg(`Loaded ${parsedGenes.length.toLocaleString()} custom gene models from ${gffFile.name}`);
+        } else {
+          setWarnMsg(`No gene/exon features found in ${gffFile.name}.`);
+        }
+      }
+
+      const vcfFile = files.find((f) => /\.(vcf|vcf\.gz|vcf\.bgz)$/i.test(f.name));
+      const tbiFile = files.find((f) => /\.tbi$/i.test(f.name));
+      if (!vcfFile) return;
+
+      setActiveSampleId(null);
+      setLoading(true);
+      try {
+        if (tbiFile) {
+          const handle = await LocalTabixVcfReader.open(vcfFile, tbiFile);
+          setTabixHandle(handle);
+          setLocalParsed(null);
+          setSourceName(vcfFile.name);
+          const detectedAsm: AssemblyId =
+            handle.assembly === 'GRCh37' || handle.assembly === 'GRCh38' ? handle.assembly : assembly;
+          setAssembly(detectedAsm);
+
+          const firstContig = handle.contigs[0] ?? '17';
+          const matchingGene = listBuiltinGenes(detectedAsm).find((g) => contigsMatch(g.contig, firstContig));
+          if (matchingGene) {
+            const pad = Math.round((matchingGene.end - matchingGene.start) * 0.05);
+            const s = Math.max(1, matchingGene.start - pad);
+            const e = matchingGene.end + pad;
+            setGeneQuery(matchingGene.symbol);
+            setActiveGene(toWidgetGeneModel(matchingGene));
+            setInitialBounds({ start: s, end: e });
+            await loadWindowFromTabix(handle, firstContig, s, e);
+          } else {
+            setInitialBounds({ start: 1, end: 250000 });
+            await loadWindowFromTabix(handle, firstContig, 1, 250000);
+          }
+          return;
+        }
+
+        // Unindexed local .vcf / .vcf.gz
+        if (vcfFile.size > UNINDEXED_WARN_BYTES) {
+          setWarnMsg(
+            `${vcfFile.name} is ${(vcfFile.size / (1024 * 1024)).toFixed(0)} MB without a .tbi index. Select both the .vcf.gz and its .tbi file together for instant multi-GB random-access seeking.`
+          );
+        }
+        const parsed = await parseLocalVcfFile(vcfFile, { maxVariants: 50000 });
+        setLocalParsed(parsed);
+        setTabixHandle(null);
+        setSourceName(vcfFile.name);
+        const detectedAsm: AssemblyId =
+          parsed.assembly === 'GRCh37' || parsed.assembly === 'GRCh38' ? parsed.assembly : assembly;
+        setAssembly(detectedAsm);
+
+        const overlap = findGeneOverlappingRegion(parsed.contig, parsed.minPos, parsed.maxPos, detectedAsm);
+        setActiveGene(overlap ? toWidgetGeneModel(overlap) : undefined);
+        if (overlap) setGeneQuery(overlap.symbol);
+        setInitialBounds({ start: parsed.minPos, end: parsed.maxPos });
+        applyWindowToLocalParsed(parsed, parsed.contig, parsed.minPos, parsed.maxPos);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [applyWindowToLocalParsed, assembly, loadWindowFromTabix]
+  );
+
+  const handleNavigate = useCallback(
+    async (rawQuery: string, targetAssembly: AssemblyId = assembly) => {
+      const q = rawQuery.trim();
+      if (!q) return;
+      setErrorMsg(null);
+      setWarnMsg(null);
+
+      // 1. Check direct region chr:start-end
+      const parsedReg = parseRegionString(q);
+      if (parsedReg) {
+        const overlap =
+          customGenes.find(
+            (g) =>
+              contigsMatch(g.contig, parsedReg.contig) &&
+              g.exons.length > 0 &&
+              Math.max(...g.exons.map((e) => e[1])) >= parsedReg.start &&
+              Math.min(...g.exons.map((e) => e[0])) <= parsedReg.end
+          ) ??
+          (() => {
+            const b = findGeneOverlappingRegion(
+              parsedReg.contig,
+              parsedReg.start,
+              parsedReg.end,
+              targetAssembly
+            );
+            return b ? toWidgetGeneModel(b) : undefined;
+          })();
+        setActiveGene(overlap);
+        setInitialBounds({ start: parsedReg.start, end: parsedReg.end });
+        if (tabixHandle) {
+          await loadWindowFromTabix(tabixHandle, parsedReg.contig, parsedReg.start, parsedReg.end);
+        } else if (localParsed) {
+          applyWindowToLocalParsed(localParsed, parsedReg.contig, parsedReg.start, parsedReg.end);
+        }
+        return;
+      }
+
+      // 2. Check custom GFF3 genes, then built-in canonical gene index, then live Ensembl REST
+      let resolved: GeneModel | undefined = customGenes.find(
+        (g) => g.symbol.toUpperCase() === q.toUpperCase()
+      );
+      if (!resolved) {
+        const builtin = lookupCanonicalGene(q, targetAssembly);
+        if (builtin) resolved = toWidgetGeneModel(builtin);
+      }
+      if (!resolved && targetAssembly !== 'custom') {
+        setLoading(true);
+        const ensembl = await fetchEnsemblGene(q, targetAssembly);
+        setLoading(false);
+        if (ensembl) resolved = ensembl;
+      }
+      if (!resolved) {
+        const suggestions = suggestSimilarGenes(q, targetAssembly, 5);
+        setErrorMsg(
+          `Gene "${q}" not found in ${targetAssembly}.${
+            suggestions.length > 0 ? ` Did you mean: ${suggestions.join(', ')}?` : ''
+          } You can also enter a chr:start-end region or drop a .gff3 file.`
+        );
+        return;
+      }
+
+      const gStart = Math.min(...resolved.exons.map((e) => e[0]));
+      const gEnd = Math.max(...resolved.exons.map((e) => e[1]));
+      const pad = Math.round((gEnd - gStart) * 0.05);
+      const s = Math.max(1, gStart - pad);
+      const e = gEnd + pad;
+      setActiveGene(resolved);
+      setInitialBounds({ start: s, end: e });
+
+      if (tabixHandle) {
+        await loadWindowFromTabix(tabixHandle, resolved.contig, s, e);
+      } else if (localParsed) {
+        applyWindowToLocalParsed(localParsed, resolved.contig, s, e);
+      }
+    },
+    [applyWindowToLocalParsed, assembly, customGenes, loadWindowFromTabix, localParsed, tabixHandle]
+  );
+
+  const handleZoom = useCallback(
+    async (factor: number) => {
+      const span = Math.max(100, regionEnd - regionStart);
+      const center = Math.round((regionStart + regionEnd) / 2);
+      const half = Math.max(50, Math.round((span * factor) / 2));
+      const nextStart = Math.max(1, center - half);
+      const nextEnd = center + half;
+      if (tabixHandle) {
+        await loadWindowFromTabix(tabixHandle, contig, nextStart, nextEnd);
+      } else if (localParsed) {
+        applyWindowToLocalParsed(localParsed, contig, nextStart, nextEnd);
+      } else {
+        setRegionStart(nextStart);
+        setRegionEnd(nextEnd);
+      }
+    },
+    [applyWindowToLocalParsed, contig, loadWindowFromTabix, localParsed, regionEnd, regionStart, tabixHandle]
+  );
+
+  const handleBrushRange = useCallback(
+    async (start: number, end: number) => {
+      if (end - start < 20) return;
+      if (tabixHandle) {
+        await loadWindowFromTabix(tabixHandle, contig, Math.round(start), Math.round(end));
+      } else if (localParsed) {
+        applyWindowToLocalParsed(localParsed, contig, Math.round(start), Math.round(end));
+      }
+    },
+    [applyWindowToLocalParsed, contig, loadWindowFromTabix, localParsed, tabixHandle]
+  );
+
+  const filteredVariants = useMemo(() => {
+    const base = filterVisualVariants(variants, {
+      afBucket,
+      category: categoryFilter,
+      passOnly,
+      query: tableSearch,
+    });
+    const sorted = [...base].sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === 'pos') cmp = a.pos - b.pos;
+      else if (sortKey === 'af') cmp = a.af - b.af;
+      else cmp = CATEGORY_META[a.category].order - CATEGORY_META[b.category].order;
+      return sortAsc ? cmp : -cmp;
+    });
+    return sorted;
+  }, [variants, afBucket, categoryFilter, passOnly, tableSearch, sortKey, sortAsc]);
+
+  const genotypeSlice = useMemo(() => {
+    if (!genotypesByIndex || sampleNames.length === 0 || filteredVariants.length === 0) return null;
+    const rows: string[][] = [];
+    const sliceVars = filteredVariants.slice(0, 120);
+    for (const v of sliceVars) {
+      const gt = genotypesByIndex.get(v.index);
+      if (gt) rows.push(gt);
+    }
+    if (rows.length === 0) return null;
+    return { variants: sliceVars, genotypes: rows };
+  }, [filteredVariants, genotypesByIndex, sampleNames]);
+
+  const downloadBlob = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) setSortAsc((v) => !v);
+    else {
+      setSortKey(key);
+      setSortAsc(true);
+    }
+  };
+
+  return (
+    <div className="vf-shell">
+      <header className="vf-header">
+        <div className="vf-brand">
+          <h1>vcffig</h1>
+          <span className="vf-local-badge">● 100% local in browser — 0 bytes uploaded</span>
+        </div>
+        <div className="vf-nav-links">
+          <button type="button" className="vf-link-btn" onClick={() => setShowCliModal(true)}>
+            CLI &amp; Agent Skill
+          </button>
+          <a
+            className="vf-link-btn"
+            href="https://github.com/seanyang0813/vcffig"
+            target="_blank"
+            rel="noreferrer"
+          >
+            GitHub ↗
+          </a>
+        </div>
+      </header>
+
+      {/* Above-the-fold dropzone */}
+      <section
+        className={`vf-dropzone${dragging ? ' dragging' : ''}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          if (e.dataTransfer.files?.length) void handleFiles(e.dataTransfer.files);
+        }}
+      >
+        <h2>Drop a local VCF to explore variants &amp; export Illustrator SVGs</h2>
+        <p>
+          Supports unindexed <code>.vcf</code> / <code>.vcf.gz</code> (up to ~150 MB), paired{' '}
+          <code>.vcf.gz</code> + <code>.tbi</code> (instant multi-GB seeking via{' '}
+          <code>Blob.slice()</code>), and optional <code>.gff3</code> gene tracks. Zero custom
+          formats, zero WASM, zero server uploads.
+        </p>
+        <div className="vf-drop-actions">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".vcf,.gz,.bgz,.tbi,.gff,.gff3"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              if (e.target.files?.length) void handleFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            className="vf-btn vf-btn-primary"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            Select .vcf.gz (+ .tbi)
+          </button>
+          <input
+            ref={gffInputRef}
+            type="file"
+            accept=".gff,.gff3"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              if (e.target.files?.length) void handleFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            className="vf-btn"
+            onClick={() => gffInputRef.current?.click()}
+          >
+            + Add .gff3 Gene Track
+          </button>
+        </div>
+        <div className="vf-demo-row">
+          <span className="vf-demo-label">Try a standard .vcf.gz + .tbi sample:</span>
+          {SHOWCASE_SAMPLES.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className={`vf-pill${activeSampleId === s.id ? ' active' : ''}`}
+              onClick={() => void handleLoadShowcase(s)}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {warnMsg && <div className="vf-banner vf-banner-warn">{warnMsg}</div>}
+      {errorMsg && <div className="vf-banner vf-banner-error">{errorMsg}</div>}
+
+      {/* Gene, Region, Zoom, and Publication SVG toolbar */}
+      <section className="vf-card">
+        <div className="vf-toolbar">
+          <select
+            className="vf-select"
+            aria-label="Genome assembly"
+            value={assembly}
+            onChange={(e) => {
+              const nextAsm = e.target.value as AssemblyId;
+              setAssembly(nextAsm);
+              if (geneQuery.trim()) void handleNavigate(geneQuery, nextAsm);
+            }}
+          >
+            <option value="GRCh38">GRCh38</option>
+            <option value="GRCh37">GRCh37</option>
+            <option value="mm39">mm39</option>
+            <option value="custom">custom (.gff3)</option>
+          </select>
+
+          <form
+            style={{ display: 'flex', gap: 6, flex: '1 1 220px' }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleNavigate(geneQuery);
+            }}
+          >
+            <input
+              className="vf-input"
+              style={{ flex: 1, minWidth: 150 }}
+              list="vcffig-gene-datalist"
+              value={geneQuery}
+              onChange={(e) => setGeneQuery(e.target.value)}
+              placeholder="Gene (BRCA1, TP53, Trp53) or chr:start-end"
+            />
+            <datalist id="vcffig-gene-datalist">
+              {builtinGeneList.map((g) => (
+                <option key={`${g.assembly}-${g.symbol}`} value={g.symbol} />
+              ))}
+            </datalist>
+            <button type="submit" className="vf-btn" disabled={loading}>
+              Go
+            </button>
+          </form>
+
+          <div style={{ display: 'flex', gap: 4 }}>
+            <button
+              type="button"
+              className="vf-btn"
+              title="Zoom in 2x"
+              aria-label="Zoom in"
+              onClick={() => void handleZoom(0.5)}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="vf-btn"
+              title="Zoom out 2x"
+              aria-label="Zoom out"
+              onClick={() => void handleZoom(2)}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className="vf-btn"
+              title="Reset zoom"
+              onClick={() => {
+                if (tabixHandle) {
+                  void loadWindowFromTabix(tabixHandle, contig, initialBounds.start, initialBounds.end);
+                } else if (localParsed) {
+                  applyWindowToLocalParsed(localParsed, contig, initialBounds.start, initialBounds.end);
+                }
+              }}
+            >
+              Reset
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="vf-btn vf-btn-primary"
+            disabled={filteredVariants.length === 0}
+            title="Open Illustrator/Inkscape-clean Publication SVG panel (89mm / 136mm / 180mm, lollipop/density, compressed introns, live preview)"
+            onClick={() => setShowSvgModal(true)}
+          >
+            Download Publication SVG
+          </button>
+        </div>
+
+        <div className="vf-meta" style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+          <span>
+            <strong>File:</strong> {sourceName || 'None'}
+          </span>
+          <span>
+            <strong>Window:</strong> {contig}:{regionStart.toLocaleString()}–{regionEnd.toLocaleString()} (
+            {assembly})
+          </span>
+          {statusMsg && <span>{loading ? 'Loading…' : statusMsg}</span>}
+        </div>
+      </section>
+
+      {/* Interactive Genomic Tracks */}
+      <section className="vf-card">
+        <div className="vf-section-head">
+          <h3>
+            {activeGene
+              ? `${activeGene.symbol} (${activeGene.transcript}) · Exon & Variant Track`
+              : `Variant Track · ${contig}:${regionStart.toLocaleString()}–${regionEnd.toLocaleString()}`}
+          </h3>
+          <span className="vf-meta">
+            Drag on lollipop track to zoom · Click any variant to inspect
+          </span>
+        </div>
+
+        {activeGene && (
+          <div className="vf-track-wrap" style={{ marginBottom: 8 }}>
+            <GeneExonTrack
+              gene={activeGene}
+              regionStart={regionStart}
+              regionEnd={regionEnd}
+              height={74}
+              onSelectExon={(s, e) => void handleBrushRange(Math.max(1, s - 200), e + 200)}
+            />
+          </div>
+        )}
+
+        <div className="vf-track-wrap">
+          <VariantLollipopTrack
+            variants={filteredVariants}
+            regionStart={regionStart}
+            regionEnd={regionEnd}
+            selectedPos={selectedVariant?.pos ?? null}
+            height={220}
+            palette="okabe-ito"
+            onSelectVariant={(v) => setSelectedVariant(v)}
+            onBrushRange={(s, e) => void handleBrushRange(s, e)}
+          />
+        </div>
+      </section>
+
+      {/* Facets: AF Spectrum & Consequence Distribution */}
+      <div className="vf-grid-2">
+        <section className="vf-card">
+          <div className="vf-section-head">
+            <h3>Allele Frequency Spectrum</h3>
+            {afBucket !== 'all' && (
+              <button type="button" className="vf-pill" onClick={() => setAfBucket('all')}>
+                Clear AF filter
+              </button>
+            )}
+          </div>
+          <AlleleFrequencySpectrum
+            variants={variants}
+            activeBucket={afBucket}
+            onSelectBucket={(b) => setAfBucket(b)}
+          />
+        </section>
+
+        <section className="vf-card">
+          <div className="vf-section-head">
+            <h3>Consequence / ClinSig Breakdown</h3>
+            {categoryFilter !== 'all' && (
+              <button type="button" className="vf-pill" onClick={() => setCategoryFilter('all')}>
+                Clear category
+              </button>
+            )}
+          </div>
+          <ConsequenceBreakdownBar
+            variants={variants}
+            activeCategory={categoryFilter}
+            onSelectCategory={(c) => setCategoryFilter(c)}
+            palette="okabe-ito"
+          />
+        </section>
+      </div>
+
+      {/* Optional Genotype Strip when VCF has sample columns */}
+      {genotypeSlice && selectedVariant && genotypesByIndex?.get(selectedVariant.index) && (
+        <section className="vf-card">
+          <div className="vf-section-head">
+            <h3>
+              Sample Genotypes ({sampleNames.length.toLocaleString()} samples) ·{' '}
+              {selectedVariant.contig}:{selectedVariant.pos.toLocaleString()} {selectedVariant.ref}&gt;
+              {selectedVariant.alt}
+            </h3>
+            <span className="vf-meta">Click any row below to inspect sample genotypes</span>
+          </div>
+          <div className="vf-track-wrap">
+            <GenotypeHaplotypeStrip
+              contig={selectedVariant.contig}
+              pos={selectedVariant.pos}
+              gtStrings={genotypesByIndex.get(selectedVariant.index)!}
+              sampleNames={sampleNames}
+              sortByGenotype
+            />
+          </div>
+        </section>
+      )}
+
+      {/* Filterable & Sortable Variant Table + CSV / VCF Export */}
+      <section className="vf-card">
+        <div className="vf-section-head">
+          <h3>
+            Variant Table ({filteredVariants.length.toLocaleString()} / {variants.length.toLocaleString()})
+          </h3>
+          <div className="vf-toolbar">
+            <input
+              className="vf-input"
+              style={{ width: 210 }}
+              value={tableSearch}
+              onChange={(e) => setTableSearch(e.target.value)}
+              placeholder="Filter pos, rsID, VEP, ClinSig…"
+            />
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={passOnly}
+                onChange={(e) => setPassOnly(e.target.checked)}
+              />
+              PASS only
+            </label>
+            <button
+              type="button"
+              className="vf-btn"
+              disabled={filteredVariants.length === 0}
+              onClick={() =>
+                downloadBlob(
+                  exportVariantsToCsv(filteredVariants),
+                  `${activeGene?.symbol || contig}_variants.csv`,
+                  'text/csv;charset=utf-8'
+                )
+              }
+            >
+              Export CSV
+            </button>
+            <button
+              type="button"
+              className="vf-btn"
+              disabled={filteredVariants.length === 0}
+              onClick={() =>
+                downloadBlob(
+                  exportVariantsToVcf(filteredVariants, {
+                    contig,
+                    assembly,
+                    sourceUrl: sourceName || 'local.vcf.gz',
+                  }),
+                  `${activeGene?.symbol || contig}_filtered.vcf`,
+                  'text/plain;charset=utf-8'
+                )
+              }
+            >
+              Export Filtered .vcf
+            </button>
+          </div>
+        </div>
+
+        <div className="vf-table-wrap">
+          <table className="vf-table">
+            <thead>
+              <tr>
+                <th onClick={() => toggleSort('pos')}>
+                  Position {sortKey === 'pos' ? (sortAsc ? '▲' : '▼') : ''}
+                </th>
+                <th>ID</th>
+                <th>Ref &gt; Alt</th>
+                <th>Filter</th>
+                <th onClick={() => toggleSort('af')}>
+                  AF {sortKey === 'af' ? (sortAsc ? '▲' : '▼') : ''}
+                </th>
+                <th onClick={() => toggleSort('category')}>
+                  Category {sortKey === 'category' ? (sortAsc ? '▲' : '▼') : ''}
+                </th>
+                <th>ClinSig / Consequence</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredVariants.slice(0, 500).map((v) => {
+                const isSel = selectedVariant?.pos === v.pos && selectedVariant?.alt === v.alt;
+                return (
+                  <tr
+                    key={`${v.index}-${v.pos}-${v.alt}`}
+                    className={isSel ? 'selected' : undefined}
+                    onClick={() => setSelectedVariant(v)}
+                  >
+                    <td className="mono">
+                      {v.contig}:{v.pos.toLocaleString()}
+                    </td>
+                    <td className="mono">{v.id || '.'}</td>
+                    <td className="mono">
+                      {v.ref.length > 10 ? `${v.ref.slice(0, 8)}…` : v.ref}&gt;
+                      {v.alt.length > 10 ? `${v.alt.slice(0, 8)}…` : v.alt}
+                    </td>
+                    <td>{v.filter}</td>
+                    <td className="mono">
+                      {v.af === 0 ? '0' : v.af < 0.001 ? v.af.toExponential(2) : v.af.toFixed(4)}
+                    </td>
+                    <td>
+                      <span
+                        className="vf-cat-dot"
+                        style={{ background: CATEGORY_META[v.category].color }}
+                      />
+                      {CATEGORY_META[v.category].label}
+                    </td>
+                    <td>{v.clnsig || v.vepSummary || v.consequence || '—'}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {filteredVariants.length > 500 && (
+          <div className="vf-meta" style={{ marginTop: 6 }}>
+            Showing first 500 rows in table; CSV, VCF, and Publication SVG exports include all{' '}
+            {filteredVariants.length.toLocaleString()} filtered variants.
+          </div>
+        )}
+      </section>
+
+      {/* Publication SVG Modal */}
+      {showSvgModal && (
+        <div className="vf-modal-backdrop" onClick={() => setShowSvgModal(false)}>
+          <div className="vf-modal" onClick={(e) => e.stopPropagation()}>
+            <PublicationSvgPanel
+              contig={contig}
+              regionStart={regionStart}
+              regionEnd={regionEnd}
+              assembly={assembly}
+              variants={filteredVariants}
+              gene={activeGene}
+              defaultTitle={sourceName ? `Local: ${sourceName}` : undefined}
+              defaultPassOnly={passOnly}
+              defaultSelectedPos={selectedVariant?.pos ?? null}
+              sourceLabel={sourceName || 'local.vcf.gz'}
+              onClose={() => setShowSvgModal(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* CLI & Coding Agent Skill Modal */}
+      {showCliModal && (
+        <div className="vf-modal-backdrop" onClick={() => setShowCliModal(false)}>
+          <div className="vf-modal" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+            <div className="vf-section-head">
+              <h3>Headless CLI (vcf-fig) &amp; Coding-Agent Skill</h3>
+              <button type="button" className="vf-btn" onClick={() => setShowCliModal(false)}>
+                Close
+              </button>
+            </div>
+            <p className="vf-meta" style={{ marginBottom: 10 }}>
+              Calls the exact same DOM-free <code>@vcffig/svg-core</code> engine as this browser app
+              (byte-identical SVG output) and rasterizes crisp 300-DPI PNG previews via{' '}
+              <code>@resvg/resvg-js</code>.
+            </p>
+            <pre
+              style={{
+                background: '#0f172a',
+                color: '#e2e8f0',
+                padding: 14,
+                borderRadius: 10,
+                overflowX: 'auto',
+                fontSize: 12.5,
+              }}
+            >{`npx vcf-fig render cohort.vcf.gz \\
+  --gene BRCA1 \\
+  --assembly GRCh38 \\
+  --pass-only \\
+  --af-max 0.005 \\
+  --width 89mm \\
+  --out fig.svg \\
+  --preview fig.png \\
+  --report json`}</pre>
+            <p className="vf-meta" style={{ marginTop: 10 }}>
+              See <code>SKILL.md</code> in the repository root for the closed-loop agent workflow
+              (render → inspect <code>RenderReport.warnings</code> + <code>fig.png</code> → refine →
+              deliver editable <code>.svg</code>).
+            </p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@vcffig/cli",
+  "version": "0.1.0",
+  "description": "Headless CLI for rendering Illustrator/Inkscape-clean publication SVGs, PNG previews, and RenderReport JSON directly from standard .vcf / .vcf.gz (+ .tbi)",
+  "type": "module",
+  "bin": {
+    "vcf-fig": "./bin/vcf-fig.mjs"
+  },
+  "files": [
+    "bin"
+  ],
+  "dependencies": {
+    "@gmod/tabix": "^1.5.7",
+    "@resvg/resvg-js": "^2.6.2",
+    "@vcffig/svg-core": "file:../svg-core",
+    "@vcffig/vcf-core": "file:../vcf-core"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

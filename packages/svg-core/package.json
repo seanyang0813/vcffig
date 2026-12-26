@@ -1,0 +1,33 @@
+{
+  "name": "@vcffig/svg-core",
+  "version": "0.1.0",
+  "description": "DOM-free Illustrator/Inkscape-clean publication SVG renderer, canonical gene tracks, and RenderReport validator for genomic variants",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "keywords": [
+    "vcf",
+    "genomics",
+    "bioinformatics",
+    "svg",
+    "illustrator",
+    "publication-figure"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}
