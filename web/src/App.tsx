@@ -30,7 +30,16 @@ import {
   VariantLollipopTrack,
 } from '@vcffig/vcf-core/react';
 import { LocalTabixVcfReader } from './lib/localTabix';
+import {
+  CorsBlockedError,
+  RemoteTabixVcfReader,
+  normalizeRemoteVcfUrl,
+  resolveHuggingFaceCommitUrl,
+} from './lib/remoteTabix';
 import { PublicationSvgPanel } from './components/PublicationSvgPanel';
+
+type TabixReaderLike = LocalTabixVcfReader | RemoteTabixVcfReader;
+const HF_TOKEN_STORAGE_KEY = 'vcffig_hf_token';
 
 interface ShowcaseSample {
   id: string;
@@ -142,11 +151,25 @@ export function App() {
   const [warnMsg, setWarnMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Active data source (either indexed .vcf.gz+.tbi or unindexed parsed .vcf/.vcf.gz)
+  // Active data source (indexed local/remote .vcf.gz+.tbi or unindexed local .vcf/.vcf.gz)
   const [sourceName, setSourceName] = useState<string>('');
   const [activeSampleId, setActiveSampleId] = useState<string | null>(null);
-  const [tabixHandle, setTabixHandle] = useState<LocalTabixVcfReader | null>(null);
+  const [activeRemoteUrl, setActiveRemoteUrl] = useState<string | null>(null);
+  const [tabixHandle, setTabixHandle] = useState<TabixReaderLike | null>(null);
   const [localParsed, setLocalParsed] = useState<LocalVcfParseResult | null>(null);
+
+  // Remote URL controls & CORS/Share feedback
+  const [remoteUrlInput, setRemoteUrlInput] = useState<string>('');
+  const [remoteTbiInput, setRemoteTbiInput] = useState<string>('');
+  const [hfTokenInput, setHfTokenInput] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(HF_TOKEN_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [corsSnippet, setCorsSnippet] = useState<string | null>(null);
+  const [shareInfo, setShareInfo] = useState<{ url: string; commitSha?: string; copied: boolean } | null>(null);
 
   // Genomic window & gene state
   const [assembly, setAssembly] = useState<AssemblyId>('GRCh38');
@@ -182,9 +205,10 @@ export function App() {
   const builtinGeneList = useMemo(() => listBuiltinGenes(assembly), [assembly]);
 
   const loadWindowFromTabix = useCallback(
-    async (handle: LocalTabixVcfReader, targetContig: string, start: number, end: number) => {
+    async (handle: TabixReaderLike, targetContig: string, start: number, end: number) => {
       setLoading(true);
       setErrorMsg(null);
+      setCorsSnippet(null);
       try {
         const resolvedContig = handle.resolveContig(targetContig);
         const res = await handle.queryRegion(resolvedContig, start, end, { maxVariants: 50000 });
@@ -195,11 +219,20 @@ export function App() {
         setSampleNames(handle.sampleNames);
         setGenotypesByIndex(res.genotypesByIndex);
         setSelectedVariant(res.variants[0] ?? null);
+        const isRemote = handle instanceof RemoteTabixVcfReader;
+        const suffix = isRemote
+          ? `${(res.bytesRead / 1024).toFixed(1)} KB streamed in ${res.sliceOps} Range reqs · 0 backend servers`
+          : '0 bytes uploaded';
         setStatusMsg(
-          `Loaded ${res.variants.length.toLocaleString()} variants in ${resolvedContig}:${start.toLocaleString()}–${end.toLocaleString()} (${res.elapsedMs.toFixed(0)} ms · 0 bytes uploaded)`
+          `Loaded ${res.variants.length.toLocaleString()} variants in ${resolvedContig}:${start.toLocaleString()}–${end.toLocaleString()} (${res.elapsedMs.toFixed(0)} ms · ${suffix})`
         );
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        if (err instanceof CorsBlockedError) {
+          setErrorMsg(err.message);
+          setCorsSnippet(err.corsSnippet);
+        } else {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         setLoading(false);
       }
@@ -231,7 +264,10 @@ export function App() {
       setLoading(true);
       setErrorMsg(null);
       setWarnMsg(null);
+      setCorsSnippet(null);
+      setShareInfo(null);
       setActiveSampleId(sample.id);
+      setActiveRemoteUrl(null);
       try {
         const [vcfRes, tbiRes] = await Promise.all([fetch(sample.vcfUrl), fetch(sample.tbiUrl)]);
         if (!vcfRes.ok || !tbiRes.ok) {
@@ -259,10 +295,196 @@ export function App() {
     [loadWindowFromTabix]
   );
 
-  // Auto-load ClinVar BRCA1 on first open so users see a live working figure immediately
+  const handleOpenRemoteUrl = useCallback(
+    async (
+      rawUrl: string,
+      opts: {
+        tbiUrl?: string;
+        bearerToken?: string;
+        gene?: string;
+        region?: string;
+        assembly?: AssemblyId;
+      } = {}
+    ) => {
+      const normalized = normalizeRemoteVcfUrl(rawUrl);
+      if (!normalized) return;
+      setLoading(true);
+      setErrorMsg(null);
+      setWarnMsg(null);
+      setCorsSnippet(null);
+      setShareInfo(null);
+      setActiveSampleId(null);
+
+      const token = (opts.bearerToken ?? hfTokenInput).trim();
+      if (token) {
+        try {
+          sessionStorage.setItem(HF_TOKEN_STORAGE_KEY, token);
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      try {
+        const handle = await RemoteTabixVcfReader.open(normalized, {
+          tbiUrl: opts.tbiUrl ?? (remoteTbiInput.trim() || undefined),
+          bearerToken: token || undefined,
+        });
+        setTabixHandle(handle);
+        setLocalParsed(null);
+        setActiveRemoteUrl(handle.vcfUrl);
+        setRemoteUrlInput(handle.vcfUrl);
+        setSourceName(handle.fileName);
+
+        const targetAsm: AssemblyId =
+          opts.assembly ??
+          (handle.assembly === 'GRCh37' || handle.assembly === 'GRCh38' ? handle.assembly : 'GRCh38');
+        setAssembly(targetAsm);
+
+        // Priority 1: explicit region
+        if (opts.region) {
+          const parsed = parseRegionString(opts.region);
+          if (parsed) {
+            const overlap = findGeneOverlappingRegion(
+              parsed.contig,
+              parsed.start,
+              parsed.end,
+              targetAsm
+            );
+            setActiveGene(overlap ? toWidgetGeneModel(overlap) : undefined);
+            setGeneQuery(opts.gene || overlap?.symbol || opts.region);
+            setInitialBounds({ start: parsed.start, end: parsed.end });
+            await loadWindowFromTabix(handle, parsed.contig, parsed.start, parsed.end);
+            return;
+          }
+        }
+
+        // Priority 2: explicit gene
+        if (opts.gene) {
+          let resolved: GeneModel | undefined;
+          const builtin = lookupCanonicalGene(opts.gene, targetAsm);
+          if (builtin) resolved = toWidgetGeneModel(builtin);
+          if (!resolved && targetAsm !== 'custom') {
+            const ensembl = await fetchEnsemblGene(opts.gene, targetAsm);
+            if (ensembl) resolved = ensembl;
+          }
+          if (resolved && resolved.exons.length > 0) {
+            const gStart = Math.min(...resolved.exons.map((e) => e[0]));
+            const gEnd = Math.max(...resolved.exons.map((e) => e[1]));
+            const pad = Math.round((gEnd - gStart) * 0.05);
+            const s = Math.max(1, gStart - pad);
+            const e = gEnd + pad;
+            setGeneQuery(resolved.symbol);
+            setActiveGene(resolved);
+            setInitialBounds({ start: s, end: e });
+            await loadWindowFromTabix(handle, resolved.contig, s, e);
+            return;
+          }
+        }
+
+        // Priority 3: first canonical gene matching first contig in remote index
+        const firstContig = handle.contigs[0] ?? '17';
+        const matchingGene = listBuiltinGenes(targetAsm).find((g) => contigsMatch(g.contig, firstContig));
+        if (matchingGene) {
+          const pad = Math.round((matchingGene.end - matchingGene.start) * 0.05);
+          const s = Math.max(1, matchingGene.start - pad);
+          const e = matchingGene.end + pad;
+          setGeneQuery(matchingGene.symbol);
+          setActiveGene(toWidgetGeneModel(matchingGene));
+          setInitialBounds({ start: s, end: e });
+          await loadWindowFromTabix(handle, firstContig, s, e);
+        } else {
+          setActiveGene(undefined);
+          setGeneQuery(`${firstContig}:1-250000`);
+          setInitialBounds({ start: 1, end: 250000 });
+          await loadWindowFromTabix(handle, firstContig, 1, 250000);
+        }
+      } catch (err) {
+        if (err instanceof CorsBlockedError) {
+          setErrorMsg(err.message);
+          setCorsSnippet(err.corsSnippet);
+        } else {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+        setLoading(false);
+      }
+    },
+    [hfTokenInput, loadWindowFromTabix, remoteTbiInput]
+  );
+
+  const handleSharePaperLink = useCallback(async () => {
+    if (!activeRemoteUrl) return;
+    const token = hfTokenInput.trim() || undefined;
+    const resolved = await resolveHuggingFaceCommitUrl(activeRemoteUrl, token);
+    const params = new URLSearchParams();
+    params.set('url', resolved.pinnedUrl);
+    if (remoteTbiInput.trim()) params.set('tbi', remoteTbiInput.trim());
+    if (activeGene?.symbol) params.set('gene', activeGene.symbol);
+    else params.set('region', `${contig}:${regionStart}-${regionEnd}`);
+    params.set('assembly', assembly);
+
+    const shareUrl = `${window.location.origin}${window.location.pathname}?${params.toString()}`;
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+    setShareInfo({ url: shareUrl, commitSha: resolved.commitSha, copied });
+  }, [activeGene, activeRemoteUrl, assembly, contig, hfTokenInput, regionEnd, regionStart, remoteTbiInput]);
+
+  // On mount: scrub #hf_token= into sessionStorage, then load ?url=/?hf= or default BRCA1 sample
   useEffect(() => {
+    let tokenFromHash = '';
+    if (window.location.hash) {
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+      const tok = hashParams.get('hf_token') || hashParams.get('token');
+      if (tok) {
+        tokenFromHash = tok.trim();
+        try {
+          sessionStorage.setItem(HF_TOKEN_STORAGE_KEY, tokenFromHash);
+        } catch {
+          // ignore
+        }
+        setHfTokenInput(tokenFromHash);
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+
+    const qs = new URLSearchParams(window.location.search);
+    const urlParam = qs.get('url');
+    const hfParam = qs.get('hf');
+    const initialRemote = urlParam || (hfParam ? (hfParam.startsWith('hf:') ? hfParam : `hf:${hfParam}`) : '');
+
+    if (initialRemote) {
+      const asmRaw = qs.get('assembly');
+      const asmParam: AssemblyId | undefined =
+        asmRaw === 'GRCh38' || asmRaw === 'GRCh37' || asmRaw === 'mm39' || asmRaw === 'custom'
+          ? asmRaw
+          : undefined;
+      const storedToken =
+        tokenFromHash ||
+        (() => {
+          try {
+            return sessionStorage.getItem(HF_TOKEN_STORAGE_KEY) || '';
+          } catch {
+            return '';
+          }
+        })();
+      void handleOpenRemoteUrl(initialRemote, {
+        tbiUrl: qs.get('tbi') || undefined,
+        bearerToken: storedToken || undefined,
+        gene: qs.get('gene') || undefined,
+        region: qs.get('region') || undefined,
+        assembly: asmParam,
+      });
+      return;
+    }
+
     void handleLoadShowcase(SHOWCASE_SAMPLES[0]);
-  }, [handleLoadShowcase]);
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleFiles = useCallback(
     async (fileList: FileList | File[]) => {
@@ -270,6 +492,11 @@ export function App() {
       if (files.length === 0) return;
       setErrorMsg(null);
       setWarnMsg(null);
+      setCorsSnippet(null);
+      setShareInfo(null);
+      if (files.some((f) => /\.(vcf|vcf\.gz|vcf\.bgz)$/i.test(f.name))) {
+        setActiveRemoteUrl(null);
+      }
 
       // Handle optional .gff3 files
       const gffFile = files.find((f) => /\.(gff3?|gff\.txt)$/i.test(f.name));
@@ -506,7 +733,11 @@ export function App() {
       <header className="vf-header">
         <div className="vf-brand">
           <h1>vcffig</h1>
-          <span className="vf-local-badge">● 100% local in browser — 0 bytes uploaded</span>
+          <span className="vf-local-badge">
+            {activeRemoteUrl
+              ? '● Direct remote stream — 0 backend servers'
+              : '● 100% local in browser — 0 bytes uploaded'}
+          </span>
         </div>
         <div className="vf-nav-links">
           <button type="button" className="vf-link-btn" onClick={() => setShowCliModal(true)}>
@@ -523,7 +754,7 @@ export function App() {
         </div>
       </header>
 
-      {/* Above-the-fold dropzone */}
+      {/* Above-the-fold dropzone + Direct Remote URL (HF / R2 / S3) */}
       <section
         className={`vf-dropzone${dragging ? ' dragging' : ''}`}
         onDragOver={(e) => {
@@ -537,12 +768,12 @@ export function App() {
           if (e.dataTransfer.files?.length) void handleFiles(e.dataTransfer.files);
         }}
       >
-        <h2>Drop a local VCF to explore variants &amp; export Illustrator SVGs</h2>
+        <h2>Drop a local VCF or stream directly from Hugging Face / R2 / S3</h2>
         <p>
           Supports unindexed <code>.vcf</code> / <code>.vcf.gz</code> (up to ~150 MB), paired{' '}
           <code>.vcf.gz</code> + <code>.tbi</code> (instant multi-GB seeking via{' '}
-          <code>Blob.slice()</code>), and optional <code>.gff3</code> gene tracks. Zero custom
-          formats, zero WASM, zero server uploads.
+          <code>Blob.slice()</code> or HTTP <code>Range</code>), and optional <code>.gff3</code>{' '}
+          gene tracks. Zero custom formats, zero WASM, zero backend servers.
         </p>
         <div className="vf-drop-actions">
           <input
@@ -581,6 +812,74 @@ export function App() {
             + Add .gff3 Gene Track
           </button>
         </div>
+
+        {/* Direct Remote URL (Hugging Face / R2 / S3) */}
+        <form
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            justifyContent: 'center',
+            gap: 8,
+            maxWidth: 820,
+            margin: '0 auto 10px',
+          }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (remoteUrlInput.trim()) void handleOpenRemoteUrl(remoteUrlInput);
+          }}
+        >
+          <input
+            className="vf-input"
+            style={{ flex: '1 1 360px' }}
+            aria-label="Remote VCF URL"
+            value={remoteUrlInput}
+            onChange={(e) => setRemoteUrlInput(e.target.value)}
+            placeholder="https://huggingface.co/datasets/<org>/<repo>/resolve/main/file.vcf.gz (or hf:org/repo/file.vcf.gz)"
+          />
+          <button
+            type="submit"
+            className="vf-btn"
+            disabled={loading || !remoteUrlInput.trim()}
+          >
+            Open URL
+          </button>
+        </form>
+        <details style={{ maxWidth: 820, margin: '0 auto 12px', textAlign: 'left', fontSize: 12.5 }}>
+          <summary style={{ cursor: 'pointer', color: 'var(--muted)', fontWeight: 600 }}>
+            Advanced remote options (explicit <code>.tbi</code> URL for presigned S3, or private HF token)
+          </summary>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+            <input
+              className="vf-input"
+              style={{ flex: '1 1 300px' }}
+              aria-label="Optional explicit .tbi URL"
+              value={remoteTbiInput}
+              onChange={(e) => setRemoteTbiInput(e.target.value)}
+              placeholder="Optional explicit .tbi URL (default: <vcf-url>.tbi)"
+            />
+            <input
+              className="vf-input"
+              type="password"
+              style={{ flex: '1 1 220px' }}
+              aria-label="Private Hugging Face read-only token"
+              value={hfTokenInput}
+              onChange={(e) => {
+                setHfTokenInput(e.target.value);
+                try {
+                  if (e.target.value.trim()) {
+                    sessionStorage.setItem(HF_TOKEN_STORAGE_KEY, e.target.value.trim());
+                  } else {
+                    sessionStorage.removeItem(HF_TOKEN_STORAGE_KEY);
+                  }
+                } catch {
+                  // ignore
+                }
+              }}
+              placeholder="Private HF read-only token (sessionStorage only)"
+            />
+          </div>
+        </details>
+
         <div className="vf-demo-row">
           <span className="vf-demo-label">Try a standard .vcf.gz + .tbi sample:</span>
           {SHOWCASE_SAMPLES.map((s) => (
@@ -597,7 +896,50 @@ export function App() {
       </section>
 
       {warnMsg && <div className="vf-banner vf-banner-warn">{warnMsg}</div>}
-      {errorMsg && <div className="vf-banner vf-banner-error">{errorMsg}</div>}
+      {errorMsg && (
+        <div className="vf-banner vf-banner-error">
+          <div>{errorMsg}</div>
+          {corsSnippet && (
+            <div style={{ marginTop: 8 }}>
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                Copy-paste Bucket CORS Policy (R2 / S3 / GCS):
+              </div>
+              <pre
+                style={{
+                  margin: 0,
+                  padding: 10,
+                  background: '#1e293b',
+                  color: '#e2e8f0',
+                  borderRadius: 8,
+                  overflowX: 'auto',
+                  fontSize: 12,
+                }}
+              >
+                {corsSnippet}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+      {shareInfo && (
+        <div className="vf-banner vf-banner-info">
+          <div style={{ fontWeight: 700, marginBottom: 4 }}>
+            {shareInfo.copied ? 'Pinned paper link copied to clipboard!' : 'Pinned paper link ready:'}{' '}
+            {shareInfo.commitSha && (
+              <span className="mono" style={{ fontWeight: 500 }}>
+                (HF commit {shareInfo.commitSha.slice(0, 10)}…)
+              </span>
+            )}
+          </div>
+          <div className="mono" style={{ wordBreak: 'break-all', fontSize: 12 }}>
+            {shareInfo.url}
+          </div>
+          <div style={{ fontSize: 12, marginTop: 4 }}>
+            Tip: Hugging Face Datasets can mint a permanent <strong>DataCite DOI</strong> per revision in
+            Dataset Settings for your paper&apos;s Data Availability statement.
+          </div>
+        </div>
+      )}
 
       {/* Gene, Region, Zoom, and Publication SVG toolbar */}
       <section className="vf-card">
@@ -677,6 +1019,17 @@ export function App() {
               Reset
             </button>
           </div>
+
+          {activeRemoteUrl && (
+            <button
+              type="button"
+              className="vf-btn"
+              title="Resolve Hugging Face main branch to immutable 40-char commit SHA and copy shareable paper URL"
+              onClick={() => void handleSharePaperLink()}
+            >
+              Share Paper Link (Pin SHA)
+            </button>
+          )}
 
           <button
             type="button"

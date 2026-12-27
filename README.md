@@ -36,8 +36,27 @@
      --report json
    ```
 
-3. **Coding-Agent Skill ([`SKILL.md`](./SKILL.md))**
+3. **Direct Hugging Face / Remote URL Viewer (Zero Backend Servers)**
+   - Open any public (or private via `#hf_token=...`) standard `.vcf.gz` + `.tbi` hosted on **Hugging Face Datasets**, **Cloudflare R2**, or **S3** directly via URL query parameters:
+     ```text
+     https://seanyang0813.github.io/vcffig/?url=https://huggingface.co/datasets/<org>/<repo>/resolve/<commit_sha>/cohort.vcf.gz&gene=BRCA1&assembly=GRCh38
+     ```
+   - Uses single CORS-safelisted `Range: bytes=start-end` GETs only (**zero `HEAD` requests**, Safari/Xet-safe).
+   - Click **"Share Paper Link (Pin SHA)"** to auto-resolve `/resolve/main/` → an immutable 40-character Hugging Face commit SHA so published paper figures never drift.
+
+4. **Coding-Agent Skill ([`SKILL.md`](./SKILL.md))**
    - Gives LLM coding agents a closed render → inspect `RenderReport.warnings` + `fig.png` → refine filters/mode → deliver editable `.svg` workflow.
+
+---
+
+## Example Figures ([`examples/`](./examples/README.md))
+
+| Figure | Dataset & Locus | Preset | Preview |
+|---|---|---|---|
+| **01 · BRCA1 Density** | ClinVar GRCh37 (`7,062` pathogenic) | `89mm` · compressed introns | [`01_brca1_clinvar_density_89mm.svg`](./examples/01_brca1_clinvar_density_89mm.svg) |
+| **02 · TP53 Hotspots** | ClinVar GRCh37 Exons 7–8 (`498` vars, 3 hotspots) | `136mm` · lollipop + labels | [`02_tp53_clinvar_lollipop_136mm.svg`](./examples/02_tp53_clinvar_lollipop_136mm.svg) |
+| **03 · CHEK2 Rare Cohort** | 1000 Genomes GRCh37 (`412` rare PASS vars) | `180mm` · lollipop | [`03_chek2_1000g_rare_180mm.svg`](./examples/03_chek2_1000g_rare_180mm.svg) |
+| **04 · SOD1 Coding VEP** | gnomAD v4.1 GRCh38 (`301` coding vars, 3 HGVS labels) | `136mm` · lollipop + labels | [`04_sod1_gnomad_v41_grch38_136mm.svg`](./examples/04_sod1_gnomad_v41_grch38_136mm.svg) |
 
 ---
 
