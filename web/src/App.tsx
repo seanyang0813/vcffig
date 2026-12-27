@@ -87,6 +87,28 @@ const SHOWCASE_SAMPLES: ShowcaseSample[] = [
     start: 29083731,
     end: 29137822,
   },
+  {
+    id: 'gnomad-sod1',
+    label: 'gnomAD SOD1 (GRCh38 · 366 KB)',
+    vcfUrl: './samples/gnomad_sod1_grch38.vcf.bgz',
+    tbiUrl: './samples/gnomad_sod1_grch38.vcf.bgz.tbi',
+    assembly: 'GRCh38',
+    gene: 'SOD1',
+    contig: 'chr21',
+    start: 31659231,
+    end: 31669393,
+  },
+  {
+    id: 'gnomad-app',
+    label: 'gnomAD APP (GRCh38 · 1.6 MB)',
+    vcfUrl: './samples/gnomad_app_grch38.vcf.bgz',
+    tbiUrl: './samples/gnomad_app_grch38.vcf.bgz.tbi',
+    assembly: 'GRCh38',
+    gene: 'APP',
+    contig: 'chr21',
+    start: 25866039,
+    end: 26185281,
+  },
 ];
 
 const UNINDEXED_WARN_BYTES = 150 * 1024 * 1024;
@@ -181,8 +203,22 @@ export function App() {
     end: 41281493,
   });
   const [geneQuery, setGeneQuery] = useState<string>('BRCA1');
+  const [geneMenuOpen, setGeneMenuOpen] = useState<boolean>(false);
+  const [isFilteringGene, setIsFilteringGene] = useState<boolean>(false);
+  const geneComboRef = useRef<HTMLDivElement | null>(null);
   const [activeGene, setActiveGene] = useState<GeneModel | undefined>(undefined);
   const [customGenes, setCustomGenes] = useState<GeneModel[]>([]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (geneComboRef.current && !geneComboRef.current.contains(e.target as Node)) {
+        setGeneMenuOpen(false);
+        setIsFilteringGene(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
 
   // Variants & genotypes in current window
   const [variants, setVariants] = useState<VisualVariant[]>([]);
@@ -203,6 +239,38 @@ export function App() {
   const [showCliModal, setShowCliModal] = useState<boolean>(false);
 
   const builtinGeneList = useMemo(() => listBuiltinGenes(assembly), [assembly]);
+
+  const geneDropdownOptions = useMemo(() => {
+    const all: Array<{ symbol: string; contig: string; exons: number; source: 'gff3' | 'builtin' }> = [
+      ...customGenes.map((g) => ({
+        symbol: g.symbol,
+        contig: g.contig,
+        exons: g.exons.length,
+        source: 'gff3' as const,
+      })),
+      ...builtinGeneList.map((g) => ({
+        symbol: g.symbol,
+        contig: g.contig,
+        exons: g.exons.length,
+        source: 'builtin' as const,
+      })),
+    ];
+    const dedup = new Map<string, (typeof all)[number]>();
+    for (const item of all) {
+      const k = item.symbol.toUpperCase();
+      if (!dedup.has(k)) dedup.set(k, item);
+    }
+    const list = Array.from(dedup.values()).sort((a, b) => a.symbol.localeCompare(b.symbol));
+    const q = geneQuery.trim().toLowerCase();
+    // Key fix: only filter when the user is actively typing a new search string;
+    // when opening the dropdown with a gene already selected, show ALL genes!
+    if (!isFilteringGene || !q || q === activeGene?.symbol.toLowerCase()) {
+      return list;
+    }
+    return list.filter(
+      (g) => g.symbol.toLowerCase().includes(q) || g.contig.toLowerCase().includes(q)
+    );
+  }, [activeGene?.symbol, builtinGeneList, customGenes, geneQuery, isFilteringGene]);
 
   const loadWindowFromTabix = useCallback(
     async (handle: TabixReaderLike, targetContig: string, start: number, end: number) => {
@@ -579,6 +647,18 @@ export function App() {
       setErrorMsg(null);
       setWarnMsg(null);
 
+      // If viewing a single-gene showcase sample and the user picks another showcase gene,
+      // seamlessly switch to that showcase sample so they immediately see real variants.
+      if (activeSampleId) {
+        const matchingSample = SHOWCASE_SAMPLES.find(
+          (s) => s.gene.toUpperCase() === q.toUpperCase()
+        );
+        if (matchingSample && matchingSample.id !== activeSampleId) {
+          await handleLoadShowcase(matchingSample);
+          return;
+        }
+      }
+
       // 1. Check direct region chr:start-end
       const parsedReg = parseRegionString(q);
       if (parsedReg) {
@@ -647,7 +727,7 @@ export function App() {
         applyWindowToLocalParsed(localParsed, resolved.contig, s, e);
       }
     },
-    [applyWindowToLocalParsed, assembly, customGenes, loadWindowFromTabix, localParsed, tabixHandle]
+    [activeSampleId, applyWindowToLocalParsed, assembly, customGenes, handleLoadShowcase, loadWindowFromTabix, localParsed, tabixHandle]
   );
 
   const handleZoom = useCallback(
@@ -961,25 +1041,104 @@ export function App() {
           </select>
 
           <form
-            style={{ display: 'flex', gap: 6, flex: '1 1 220px' }}
+            style={{ display: 'flex', gap: 6, flex: '1 1 240px' }}
             onSubmit={(e) => {
               e.preventDefault();
+              setGeneMenuOpen(false);
+              setIsFilteringGene(false);
               void handleNavigate(geneQuery);
             }}
           >
-            <input
-              className="vf-input"
-              style={{ flex: 1, minWidth: 150 }}
-              list="vcffig-gene-datalist"
-              value={geneQuery}
-              onChange={(e) => setGeneQuery(e.target.value)}
-              placeholder="Gene (BRCA1, TP53, Trp53) or chr:start-end"
-            />
-            <datalist id="vcffig-gene-datalist">
-              {builtinGeneList.map((g) => (
-                <option key={`${g.assembly}-${g.symbol}`} value={g.symbol} />
-              ))}
-            </datalist>
+            <div className="vf-combo" ref={geneComboRef}>
+              <input
+                className="vf-input"
+                aria-label="Gene or genomic region"
+                aria-expanded={geneMenuOpen}
+                aria-haspopup="listbox"
+                value={geneQuery}
+                onFocus={() => {
+                  setGeneMenuOpen(true);
+                  setIsFilteringGene(false);
+                }}
+                onChange={(e) => {
+                  setGeneQuery(e.target.value);
+                  setGeneMenuOpen(true);
+                  setIsFilteringGene(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setGeneMenuOpen(false);
+                    setIsFilteringGene(false);
+                  } else if (e.key === 'ArrowDown') {
+                    setGeneMenuOpen(true);
+                  }
+                }}
+                placeholder="Gene (BRCA1, TP53, SOD1) or chr:start-end"
+              />
+              <div className="vf-combo-actions">
+                {geneQuery && (
+                  <button
+                    type="button"
+                    className="vf-combo-icon-btn"
+                    aria-label="Clear gene input"
+                    title="Clear"
+                    onClick={() => {
+                      setGeneQuery('');
+                      setGeneMenuOpen(true);
+                      setIsFilteringGene(false);
+                    }}
+                  >
+                    ✕
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="vf-combo-icon-btn"
+                  aria-label="Show gene list"
+                  title="Show gene list"
+                  onClick={() => {
+                    setGeneMenuOpen((open) => !open);
+                    setIsFilteringGene(false);
+                  }}
+                >
+                  ▾
+                </button>
+              </div>
+              {geneMenuOpen && (
+                <div className="vf-combo-menu" role="listbox" aria-label="Gene options">
+                  {geneDropdownOptions.length === 0 ? (
+                    <div className="vf-meta" style={{ padding: '6px 9px' }}>
+                      No built-in match — press <strong>Go</strong> to look up via Ensembl REST or enter{' '}
+                      <code>chr:start-end</code>.
+                    </div>
+                  ) : (
+                    geneDropdownOptions.map((g) => {
+                      const isActive = activeGene?.symbol.toUpperCase() === g.symbol.toUpperCase();
+                      return (
+                        <button
+                          key={`${g.source}-${g.symbol}`}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          className={`vf-combo-item${isActive ? ' active' : ''}`}
+                          onClick={() => {
+                            setGeneQuery(g.symbol);
+                            setGeneMenuOpen(false);
+                            setIsFilteringGene(false);
+                            void handleNavigate(g.symbol);
+                          }}
+                        >
+                          <span>{g.symbol}</span>
+                          <span className="vf-meta mono">
+                            {g.contig} · {g.exons} ex
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
             <button type="submit" className="vf-btn" disabled={loading}>
               Go
             </button>

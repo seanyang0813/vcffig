@@ -365,6 +365,86 @@ code, pre, .mono {
   box-shadow: 0 24px 64px rgba(15, 23, 42, 0.25);
 }
 
+.vf-combo {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 200px;
+  min-width: 170px;
+}
+
+.vf-combo .vf-input {
+  width: 100%;
+  padding-right: 52px;
+}
+
+.vf-combo-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.vf-combo-icon-btn {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.vf-combo-icon-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.vf-combo-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+  z-index: 30;
+  padding: 4px;
+}
+
+.vf-combo-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  padding: 6px 9px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 13px;
+  color: #0f172a;
+  cursor: pointer;
+}
+
+.vf-combo-item:hover {
+  background: #f1f5f9;
+}
+
+.vf-combo-item.active {
+  background: #f0fdfa;
+  color: #0f766e;
+  font-weight: 700;
+}
+
 @media (max-width: 640px) {
   .vf-shell {
     padding: 10px 12px 36px;
