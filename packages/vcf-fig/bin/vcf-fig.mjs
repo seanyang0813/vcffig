@@ -154,14 +154,35 @@ function parseFirstNum(raw) {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function extractVepSummary(raw) {
+function cleanHgvsField(raw) {
   if (!raw) return undefined;
+  let s = raw.trim();
+  if (!s) return undefined;
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    s = s.replace(/%3D/gi, '=');
+  }
+  const colonIdx = s.indexOf(':');
+  if (colonIdx !== -1 && /^(ENS[TP]|NM_|NP_|XM_|XP_)/i.test(s)) {
+    s = s.slice(colonIdx + 1);
+  }
+  return s.trim() || undefined;
+}
+
+function extractVepFields(raw) {
+  if (!raw) return {};
   const first = raw.split(',')[0];
   const parts = first.split('|');
   if (parts.length >= 4) {
-    return `${parts[1] || ''}|${parts[2] || ''}|${parts[3] || ''}${parts[10] ? `|${parts[10]}` : ''}`;
+    const hgvsc = cleanHgvsField(parts[10]);
+    const hgvsp = cleanHgvsField(parts[11]);
+    return {
+      vepSummary: `${parts[1] || ''}|${parts[2] || ''}|${parts[3] || ''}${hgvsc ? `|${hgvsc}` : ''}${hgvsp ? `|${hgvsp}` : ''}`,
+      hgvsp,
+    };
   }
-  return first.slice(0, 80);
+  return { vepSummary: first.slice(0, 80) };
 }
 
 function parseVcfLineToCoreVariant(line) {
@@ -176,7 +197,7 @@ function parseVcfLineToCoreVariant(line) {
   if (af === undefined && ac !== undefined && an !== undefined && an > 0) {
     af = ac / an;
   }
-  const vepSummary = extractVepSummary(info.vep ?? info.CSQ ?? info.ANN);
+  const { vepSummary, hgvsp } = extractVepFields(info.vep ?? info.CSQ ?? info.ANN);
   return {
     contig: cols[0],
     pos,
@@ -189,6 +210,7 @@ function parseVcfLineToCoreVariant(line) {
     an,
     clnsig: info.CLNSIG,
     vepSummary,
+    hgvsp,
     consequence: info.MC,
   };
 }
@@ -355,6 +377,11 @@ async function main() {
     const resvg = new Resvg(svg, {
       fitTo: { mode: 'width', value: targetPx },
       background: '#FFFFFF',
+      font: {
+        defaultFontFamily: 'Liberation Sans',
+        sansSerifFamily: 'Liberation Sans',
+        loadSystemFonts: true,
+      },
     });
     const pngData = resvg.render();
     await fsp.mkdir(path.dirname(path.resolve(opts.preview)), { recursive: true });

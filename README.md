@@ -53,10 +53,10 @@
 
 | Figure | Dataset & Locus | Preset | Preview |
 |---|---|---|---|
-| **01 · BRCA1 Density** | ClinVar GRCh37 (`7,062` pathogenic) | `89mm` · compressed introns | [`01_brca1_clinvar_density_89mm.svg`](./examples/01_brca1_clinvar_density_89mm.svg) |
-| **02 · TP53 Hotspots** | ClinVar GRCh37 Exons 7–8 (`498` vars, 3 hotspots) | `136mm` · lollipop + labels | [`02_tp53_clinvar_lollipop_136mm.svg`](./examples/02_tp53_clinvar_lollipop_136mm.svg) |
-| **03 · CHEK2 Rare Cohort** | 1000 Genomes GRCh37 (`412` rare PASS vars) | `180mm` · lollipop | [`03_chek2_1000g_rare_180mm.svg`](./examples/03_chek2_1000g_rare_180mm.svg) |
-| **04 · SOD1 Coding VEP** | gnomAD v4.1 GRCh38 (`301` coding vars, 3 HGVS labels) | `136mm` · lollipop + labels | [`04_sod1_gnomad_v41_grch38_136mm.svg`](./examples/04_sod1_gnomad_v41_grch38_136mm.svg) |
+| **01 · BRCA1 Density** | ClinVar GRCh37 (`4,136` Pathogenic / Likely Pathogenic) | `89mm` · compressed introns | [`01_brca1_clinvar_density_89mm.svg`](./examples/01_brca1_clinvar_density_89mm.svg) |
+| **02 · TP53 Hotspots** | ClinVar GRCh37 Exons 7–8 (`214` Pathogenic, recurrence) | `136mm` · lollipop + labels | [`02_tp53_clinvar_hotspots_136mm.svg`](./examples/02_tp53_clinvar_hotspots_136mm.svg) |
+| **03 · APP 18-Exon Map** | gnomAD v4.1 GRCh38 (`1,508` coding PASS vars) | `180mm` · density | [`03_app_gnomad_v41_grch38_180mm.svg`](./examples/03_app_gnomad_v41_grch38_180mm.svg) |
+| **04 · SOD1 Ultra-Rare** | gnomAD v4.1 GRCh38 (`145` pLoF/Missense, 5 HGVS labels) | `136mm` · lollipop + labels | [`04_sod1_gnomad_v41_grch38_136mm.svg`](./examples/04_sod1_gnomad_v41_grch38_136mm.svg) |
 
 ---
 

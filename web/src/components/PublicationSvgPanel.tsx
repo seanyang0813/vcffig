@@ -84,6 +84,7 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
         an: v.an,
         clnsig: v.clnsig,
         vepSummary: v.vepSummary,
+        hgvsp: v.hgvsp,
         consequence: v.consequence,
       })),
     [variants]

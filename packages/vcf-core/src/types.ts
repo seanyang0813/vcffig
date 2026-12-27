@@ -22,6 +22,7 @@ export interface VisualVariant {
   nhomalt?: number;
   grpmax?: string;
   vepSummary?: string;
+  hgvsp?: string;
   consequence?: string;
   clnsig?: string;
   geneInfo?: string;

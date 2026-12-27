@@ -41,10 +41,29 @@ function r2(n: number): string {
   return Number.isFinite(n) ? n.toFixed(2) : '0.00';
 }
 
-function fmtMb(pos: number): string {
-  if (pos >= 1_000_000) return `${(pos / 1_000_000).toFixed(3)} Mb`;
-  if (pos >= 1_000) return `${(pos / 1_000).toFixed(1)} kb`;
-  return `${pos} bp`;
+const CATEGORY_SET = new Set<string>(Object.keys(OKABE_ITO_PALETTE));
+
+function formatGenomicTick(pos: number, span: number): string {
+  if (span < 5_000) return pos.toLocaleString('en-US');
+  if (span < 150_000) return `${(pos / 1_000).toFixed(1)} kb`;
+  if (span < 2_000_000) return `${(pos / 1_000_000).toFixed(3)} Mb`;
+  return `${(pos / 1_000_000).toFixed(2)} Mb`;
+}
+
+function cleanHgvsToken(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  let s = raw.trim();
+  if (!s) return undefined;
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    s = s.replace(/%3D/gi, '=');
+  }
+  const colonIdx = s.indexOf(':');
+  if (colonIdx !== -1 && /^(ENS[TP]|NM_|NP_|XM_|XP_)/i.test(s)) {
+    s = s.slice(colonIdx + 1);
+  }
+  return s.trim() || undefined;
 }
 
 export function classifyCoreVariant(v: CoreVariant): VariantConsequenceCategory {
@@ -126,6 +145,7 @@ function splitExonUtrCds(
 interface CoordMapper {
   mapX(pos: number): number;
   intronBreaks: number[];
+  intronSpans: Array<{ x1: number; x2: number; gSpan: number }>;
 }
 
 function buildCoordMapper(
@@ -137,11 +157,22 @@ function buildCoordMapper(
   gene?: CanonicalGeneModel
 ): CoordMapper {
   const span = Math.max(1, regionEnd - regionStart);
+  const buildLinearIntrons = (mapFn: (p: number) => number): Array<{ x1: number; x2: number; gSpan: number }> => {
+    if (!gene || gene.exons.length < 2) return [];
+    const sorted = [...gene.exons].sort((a, b) => a[0] - b[0]);
+    const out: Array<{ x1: number; x2: number; gSpan: number }> = [];
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const s = Math.max(regionStart, sorted[i][1]);
+      const e = Math.min(regionEnd, sorted[i + 1][0]);
+      if (e > s) out.push({ x1: mapFn(s), x2: mapFn(e), gSpan: e - s });
+    }
+    return out;
+  };
+
   if (intronScale !== 'compressed' || !gene || gene.exons.length < 2) {
-    return {
-      mapX: (pos: number) => padL + ((Math.max(regionStart, Math.min(regionEnd, pos)) - regionStart) / span) * plotW,
-      intronBreaks: [],
-    };
+    const mapX = (pos: number) =>
+      padL + ((Math.max(regionStart, Math.min(regionEnd, pos)) - regionStart) / span) * plotW;
+    return { mapX, intronBreaks: [], intronSpans: buildLinearIntrons(mapX) };
   }
 
   // Merge exons clipped to [regionStart, regionEnd] in ascending genomic order with 25 bp splice padding
@@ -151,10 +182,9 @@ function buildCoordMapper(
     .sort((a, b) => a[0] - b[0]);
 
   if (rawExons.length < 2) {
-    return {
-      mapX: (pos: number) => padL + ((Math.max(regionStart, Math.min(regionEnd, pos)) - regionStart) / span) * plotW,
-      intronBreaks: [],
-    };
+    const mapX = (pos: number) =>
+      padL + ((Math.max(regionStart, Math.min(regionEnd, pos)) - regionStart) / span) * plotW;
+    return { mapX, intronBreaks: [], intronSpans: buildLinearIntrons(mapX) };
   }
 
   const merged: Array<[number, number]> = [rawExons[0]];
@@ -167,7 +197,6 @@ function buildCoordMapper(
     }
   }
 
-  // Build alternating segments (intron/flank vs exon) with compressed intron weights
   interface Seg {
     gStart: number;
     gEnd: number;
@@ -189,19 +218,19 @@ function buildCoordMapper(
   const exonCount = segs.filter((s) => s.isExon).length;
   const intronCount = segs.length - exonCount;
   if (intronCount === 0) {
-    return {
-      mapX: (pos: number) => padL + ((Math.max(regionStart, Math.min(regionEnd, pos)) - regionStart) / span) * plotW,
-      intronBreaks: [],
-    };
+    const mapX = (pos: number) =>
+      padL + ((Math.max(regionStart, Math.min(regionEnd, pos)) - regionStart) / span) * plotW;
+    return { mapX, intronBreaks: [], intronSpans: [] };
   }
 
   const totalExonBp = segs.reduce((acc, s) => acc + (s.isExon ? Math.max(1, s.gEnd - s.gStart) : 0), 0);
-  const intronWidthEach = Math.min(plotW * 0.25 / intronCount, Math.max(3.5, plotW * 0.018));
+  const intronWidthEach = Math.min((plotW * 0.25) / intronCount, Math.max(3.5, plotW * 0.018));
   const totalIntronW = intronWidthEach * intronCount;
   const availExonW = Math.max(10, plotW - totalIntronW);
 
   let xCursor = padL;
   const intronBreaks: number[] = [];
+  const intronSpans: Array<{ x1: number; x2: number; gSpan: number }> = [];
   for (const seg of segs) {
     seg.xStart = xCursor;
     if (seg.isExon) {
@@ -209,7 +238,10 @@ function buildCoordMapper(
       seg.xEnd = xCursor + w;
     } else {
       seg.xEnd = xCursor + intronWidthEach;
-      if (seg.gEnd - seg.gStart > 500) {
+      const gSpan = seg.gEnd - seg.gStart;
+      intronSpans.push({ x1: seg.xStart, x2: seg.xEnd, gSpan });
+      // Only draw subtle compressed break ticks when the intron gap is visually wide enough (>= 6 pt)
+      if (gSpan > 500 && seg.xEnd - seg.xStart >= 6) {
         intronBreaks.push((seg.xStart + seg.xEnd) / 2);
       }
     }
@@ -227,7 +259,7 @@ function buildCoordMapper(
     return p <= regionStart ? padL : padL + plotW;
   };
 
-  return { mapX, intronBreaks };
+  return { mapX, intronBreaks, intronSpans };
 }
 
 function isHighlighted(v: CoreVariant, highlightSet: Set<string>): boolean {
@@ -238,20 +270,25 @@ function isHighlighted(v: CoreVariant, highlightSet: Set<string>): boolean {
   if (highlightSet.has(`${bare}:${v.pos}`)) return true;
   if (highlightSet.has(`chr${bare}:${v.pos}`)) return true;
   if (highlightSet.has(`${bare}-${v.pos}-${v.ref.toLowerCase()}-${v.alt.toLowerCase()}`)) return true;
-  if (v.hgvsp && highlightSet.has(v.hgvsp.toLowerCase())) return true;
+  const cleanP = cleanHgvsToken(v.hgvsp);
+  if (cleanP && highlightSet.has(cleanP.toLowerCase())) return true;
   return false;
 }
 
 function shortVariantLabel(v: CoreVariant): string {
-  if (v.hgvsp) return v.hgvsp;
+  const cleanP = cleanHgvsToken(v.hgvsp);
+  if (cleanP) return cleanP;
   if (v.vepSummary) {
     const parts = v.vepSummary.split('|');
-    if (parts[3]) return parts[3].replace(/^p\./, 'p.');
+    const pTok = cleanHgvsToken(parts[4]);
+    if (pTok) return pTok;
+    const cTok = cleanHgvsToken(parts[3]);
+    if (cTok) return cTok;
   }
   if (v.id && v.id !== '.' && v.id.startsWith('rs')) return v.id;
   const ref = v.ref.length > 4 ? `${v.ref.slice(0, 3)}…` : v.ref;
   const alt = v.alt.length > 4 ? `${v.alt.slice(0, 3)}…` : v.alt;
-  return `${v.pos.toLocaleString()} ${ref}>${alt}`;
+  return `${v.pos.toLocaleString('en-US')} ${ref}>${alt}`;
 }
 
 export interface RenderFigureOptions {
@@ -331,8 +368,12 @@ export function renderFigureSvg(
     if (f?.afMax !== undefined && Number.isFinite(v.af) && v.af > f.afMax) return false;
     if (csqFilters) {
       const cat = classifyCoreVariant(v);
-      const hay = `${cat} ${v.clnsig ?? ''} ${v.vepSummary ?? ''} ${v.consequence ?? ''}`.toLowerCase();
-      if (!csqFilters.some((q) => hay.includes(q))) return false;
+      const soHay = `${v.vepSummary ?? ''} ${v.consequence ?? ''}`.toLowerCase();
+      const matched = csqFilters.some((q) => {
+        if (CATEGORY_SET.has(q)) return cat === q;
+        return soHay.includes(q);
+      });
+      if (!matched) return false;
     }
     return true;
   });
@@ -342,31 +383,73 @@ export function renderFigureSvg(
     (a, b) => a.pos - b.pos || a.ref.localeCompare(b.ref) || a.alt.localeCompare(b.alt)
   );
 
+  // Determine lollipop sub-mode: Population AF vs. ProteinPaint/cBioPortal Site-Recurrence
+  const afPositiveCount = plotted.reduce((acc, v) => acc + (v.af > 0 ? 1 : 0), 0);
+  const useRecurrenceLollipop =
+    spec.layout.mode === 'lollipop' &&
+    plotted.length > 0 &&
+    afPositiveCount < Math.max(1, Math.ceil(plotted.length * 0.25));
+
+  interface SiteGroup {
+    pos: number;
+    count: number;
+    rep: CoreVariant;
+    cat: VariantConsequenceCategory;
+    hl: boolean;
+  }
+  const siteGroups: SiteGroup[] = [];
+  if (useRecurrenceLollipop) {
+    const byPos = new Map<number, CoreVariant[]>();
+    for (const v of plotted) {
+      const arr = byPos.get(v.pos);
+      if (arr) arr.push(v);
+      else byPos.set(v.pos, [v]);
+    }
+    for (const [pos, arr] of byPos.entries()) {
+      const sorted = [...arr].sort((a, b) => {
+        const ha = isHighlighted(a, highlightSet);
+        const hb = isHighlighted(b, highlightSet);
+        if (ha !== hb) return ha ? -1 : 1;
+        return OKABE_ITO_PALETTE[classifyCoreVariant(a)].priority - OKABE_ITO_PALETTE[classifyCoreVariant(b)].priority;
+      });
+      const rep = sorted[0];
+      siteGroups.push({
+        pos,
+        count: arr.length,
+        rep,
+        cat: classifyCoreVariant(rep),
+        hl: sorted.some((v) => isHighlighted(v, highlightSet)),
+      });
+    }
+    siteGroups.sort((a, b) => a.pos - b.pos);
+  }
+
   // 3. Print-accurate physical geometry (exact mm -> pt viewBox so font-size="6".."8" is 6-8pt in Illustrator)
   const widthMm = spec.layout.widthMm;
   const widthPt = Number((widthMm * PT_PER_MM).toFixed(2));
   const compact = widthMm === 89;
-  const padL = compact ? 30 : 38;
+  const padL = compact ? 32 : 40;
   const padR = compact ? 8 : 12;
   const plotW = widthPt - padL - padR;
+  const regionSpan = Math.max(1, region.end - region.start);
 
   const titleText =
     spec.title ??
-    (gene ? `${gene.symbol} (${gene.transcript}, ${spec.assembly})` : `${region.contig}:${region.start.toLocaleString()}-${region.end.toLocaleString()}`);
+    (gene ? `${gene.symbol} (${gene.transcript}, ${spec.assembly})` : `${region.contig}:${region.start.toLocaleString('en-US')}-${region.end.toLocaleString('en-US')}`);
   const subtitleText =
     spec.subtitle ??
     (compact
-      ? `${region.contig}:${region.start.toLocaleString()}–${region.end.toLocaleString()} · ${plotted.length.toLocaleString()} vars${
+      ? `${region.contig}:${region.start.toLocaleString('en-US')}–${region.end.toLocaleString('en-US')} · ${plotted.length.toLocaleString('en-US')} vars${
           f?.passOnly ? ' · PASS' : ''
         }${f?.afMax !== undefined ? ` · AF≤${f.afMax}` : ''}`
-      : `${region.contig}:${region.start.toLocaleString()}–${region.end.toLocaleString()} · ${plotted.length.toLocaleString()} / ${inWindow.length.toLocaleString()} variants${
+      : `${region.contig}:${region.start.toLocaleString('en-US')}–${region.end.toLocaleString('en-US')} · ${plotted.length.toLocaleString('en-US')} / ${inWindow.length.toLocaleString('en-US')} variants${
           f?.passOnly ? ' · PASS' : ''
         }${f?.afMax !== undefined ? ` · AF≤${f.afMax}` : ''}${spec.layout.intronScale === 'compressed' ? ' · Compressed introns' : ''}`);
 
   const headerH = 26;
   const exonTop = headerH + 4;
-  const exonH = gene ? 28 : 0;
-  const labelBandH = spec.layout.mode === 'lollipop' ? 22 : 10;
+  const exonH = gene ? 30 : 0;
+  const labelBandH = spec.layout.mode === 'lollipop' ? 26 : 10;
   const plotTop = exonTop + exonH + labelBandH + 4;
   const plotH = compact ? 92 : widthMm === 136 ? 112 : 124;
   const axisBottom = plotTop + plotH;
@@ -401,10 +484,21 @@ export function renderFigureSvg(
     `<text x="${r2(padL)}" y="21.50" font-size="6.5" fill="#475569">${escXml(subtitleText)}</text>`
   );
 
-  // Compute y-axis scale
+  // Compute y-axis scale & honest ticks
   let maxYVal = 1;
-  if (spec.layout.mode === 'lollipop') {
-    maxYVal = 6; // -log10(AF) from 0 to 6
+  let yTicks: number[] = [];
+  let yTitle = 'Variants / bin';
+
+  if (spec.layout.mode === 'lollipop' && !useRecurrenceLollipop) {
+    maxYVal = 6; // -log10(AF) from 0 (AF=1) to 6 (AF<=1e-6)
+    yTicks = [0, 2, 4, 6];
+    yTitle = 'Allele frequency';
+  } else if (useRecurrenceLollipop) {
+    maxYVal = Math.max(2, ...siteGroups.map((s) => s.count));
+    const step = maxYVal <= 4 ? 1 : maxYVal <= 10 ? 2 : Math.ceil(maxYVal / 4);
+    for (let t = 0; t < maxYVal; t += step) yTicks.push(t);
+    if (yTicks[yTicks.length - 1] !== maxYVal) yTicks.push(maxYVal);
+    yTitle = 'Alleles / site';
   } else {
     const bins = compact ? 44 : widthMm === 136 ? 64 : 84;
     const binTotals = new Array<number>(bins).fill(0);
@@ -413,17 +507,22 @@ export function renderFigureSvg(
       binTotals[Math.floor(frac * bins)]++;
     }
     maxYVal = Math.max(1, ...binTotals);
+    yTicks = [0, Math.ceil(maxYVal / 2), maxYVal];
+    yTitle = 'Variants / bin';
   }
 
   // Horizontal gridlines & y-axis ticks
-  const yTicks = spec.layout.mode === 'lollipop' ? [0, 2, 4, 6] : [0, Math.ceil(maxYVal / 2), maxYVal];
+  const afTickLabels: Record<number, string> = { 0: '1', 2: '10⁻²', 4: '10⁻⁴', 6: '≤10⁻⁶' };
   for (const tv of yTicks) {
     const frac = tv / Math.max(1, maxYVal);
     const y = axisBottom - frac * plotH;
     axesLines.push(
       `<line x1="${r2(padL)}" y1="${r2(y)}" x2="${r2(padL + plotW)}" y2="${r2(y)}" stroke="#E2E8F0" stroke-width="0.5"/>`
     );
-    const lbl = spec.layout.mode === 'lollipop' ? (tv === 0 ? '1' : `1e-${tv}`) : String(tv);
+    const lbl =
+      spec.layout.mode === 'lollipop' && !useRecurrenceLollipop
+        ? (afTickLabels[tv] ?? `10⁻${tv}`)
+        : String(tv);
     axesLines.push(
       `<text x="${r2(padL - 3.5)}" y="${r2(y + 2)}" font-size="6" fill="#475569" text-anchor="end">${escXml(lbl)}</text>`
     );
@@ -438,36 +537,37 @@ export function renderFigureSvg(
   );
 
   // Y-axis title (rotated editable text)
-  const yTitle = spec.layout.mode === 'lollipop' ? '-log10(AF)' : 'Variants / bin';
   axesLines.push(
     `<text x="9.00" y="${r2(plotTop + plotH / 2)}" font-size="6.5" font-weight="600" fill="#334155" text-anchor="middle" transform="rotate(-90 9.00 ${r2(plotTop + plotH / 2)})">${escXml(yTitle)}</text>`
   );
 
-  // X-axis genomic coordinate ticks
-  const tickCount = compact ? 3 : 5;
+  // X-axis genomic coordinate ticks (span-aware; no orphan middle ticks in compressed mode)
+  const tickCount = spec.layout.intronScale === 'compressed' ? 1 : compact ? 3 : 5;
   for (let t = 0; t <= tickCount; t++) {
     const frac = t / tickCount;
-    const pos = Math.round(region.start + frac * (region.end - region.start));
+    const pos = Math.round(region.start + frac * regionSpan);
     const x = spec.layout.intronScale === 'compressed' ? padL + frac * plotW : mapper.mapX(pos);
     axesLines.push(
       `<line x1="${r2(x)}" y1="${r2(axisBottom)}" x2="${r2(x)}" y2="${r2(axisBottom + 3)}" stroke="#334155" stroke-width="0.6"/>`
     );
     const anchor = t === 0 ? 'start' : t === tickCount ? 'end' : 'middle';
-    const labelStr =
-      spec.layout.intronScale === 'compressed' && t > 0 && t < tickCount
-        ? ''
-        : fmtMb(pos);
-    if (labelStr) {
-      axesLines.push(
-        `<text x="${r2(x)}" y="${r2(axisBottom + 10)}" font-size="6" fill="#475569" text-anchor="${anchor}">${escXml(labelStr)}</text>`
-      );
-    }
+    const labelStr = formatGenomicTick(pos, regionSpan);
+    axesLines.push(
+      `<text x="${r2(x)}" y="${r2(axisBottom + 10)}" font-size="6" fill="#475569" text-anchor="${anchor}">${escXml(labelStr)}</text>`
+    );
   }
+  const xAxisTitle =
+    spec.layout.intronScale === 'compressed'
+      ? `${region.contig} (${spec.assembly} · introns compressed)`
+      : regionSpan < 5_000
+        ? `${region.contig} position (bp · ${spec.assembly})`
+        : `${region.contig} (${spec.assembly})`;
   axesLines.push(
-    `<text x="${r2(padL + plotW / 2)}" y="${r2(axisBottom + 17)}" font-size="6.5" font-weight="600" fill="#334155" text-anchor="middle">${escXml(region.contig)} (${spec.assembly})</text>`
+    `<text x="${r2(padL + plotW / 2)}" y="${r2(axisBottom + 17)}" font-size="6.5" font-weight="600" fill="#334155" text-anchor="middle">${escXml(xAxisTitle)}</text>`
   );
 
   // ── layer-exons ──────────────────────────────────────────────────────────────
+  let hasVisibleNmd = false;
   if (gene) {
     const trackMidY = exonTop + 15;
     exonLines.push(
@@ -480,18 +580,23 @@ export function renderFigureSvg(
       `<line x1="${r2(gX1)}" y1="${r2(trackMidY)}" x2="${r2(gX2)}" y2="${r2(trackMidY)}" stroke="#94A3B8" stroke-width="0.9"/>`
     );
 
-    // Strand chevrons along introns (XML-escaped for strict XML parsers & Illustrator)
+    // Strand chevrons ONLY inside introns wide enough (>= 16 pt) so they never overlap exons or break marks
     const chevron = gene.strand === 1 ? '&gt;' : '&lt;';
-    const stepPt = compact ? 18 : 24;
-    for (let cx = gX1 + 10; cx < gX2 - 10; cx += stepPt) {
-      exonLines.push(
-        `<text x="${r2(cx)}" y="${r2(trackMidY + 2)}" font-size="5.5" fill="#94A3B8" text-anchor="middle">${chevron}</text>`
-      );
+    const stepPt = compact ? 20 : 26;
+    for (const iv of mapper.intronSpans) {
+      const ivW = iv.x2 - iv.x1;
+      if (ivW < 16) continue;
+      for (let cx = iv.x1 + 8; cx <= iv.x2 - 8; cx += stepPt) {
+        exonLines.push(
+          `<text x="${r2(cx)}" y="${r2(trackMidY + 2)}" font-size="5.5" fill="#94A3B8" text-anchor="middle">${chevron}</text>`
+        );
+      }
     }
 
     // 55bp + final exon NMD-escape highlight band
     for (const [ns, ne] of computeNmdEscapeIntervals(gene)) {
       if (ne < region.start || ns > region.end) continue;
+      hasVisibleNmd = true;
       const nx1 = mapper.mapX(Math.max(region.start, ns));
       const nx2 = mapper.mapX(Math.min(region.end, ne));
       exonLines.push(
@@ -499,27 +604,48 @@ export function renderFigureSvg(
       );
     }
 
-    // Exons: CDS (100% height = 8pt) vs UTR (50% height = 4pt)
-    for (const [es, ee] of gene.exons) {
+    // Exons: CDS (100% height = 8pt) vs UTR (50% height = 4pt) + strand-aware Exon numbering
+    const orderedExons = [...gene.exons].sort((a, b) => a[0] - b[0]);
+    const totalExons = orderedExons.length;
+    for (let idx = 0; idx < totalExons; idx++) {
+      const [es, ee] = orderedExons[idx];
       if (ee < region.start || es > region.end) continue;
+      const exonNum = gene.strand === 1 ? idx + 1 : totalExons - idx;
+      let cdsLeft = Infinity;
+      let cdsRight = -Infinity;
       for (const seg of splitExonUtrCds(es, ee, gene.cdsStart, gene.cdsEnd)) {
         const sx1 = mapper.mapX(Math.max(region.start, seg.start));
         const sx2 = mapper.mapX(Math.min(region.end, seg.end));
         const h = seg.isCds ? 8.0 : 4.0;
         const fill = seg.isCds ? '#1D4ED8' : '#93C5FD';
+        if (seg.isCds) {
+          cdsLeft = Math.min(cdsLeft, sx1);
+          cdsRight = Math.max(cdsRight, sx2);
+        }
         exonLines.push(
           `<rect x="${r2(sx1)}" y="${r2(trackMidY - h / 2)}" width="${r2(Math.max(0.8, sx2 - sx1))}" height="${r2(h)}" fill="${fill}" rx="0.5"/>`
         );
       }
+      // Label exons that are visually wide enough (>= 16 pt inside CDS, or >= 11 pt just below)
+      const cdsW = cdsRight - cdsLeft;
+      if (cdsW >= 16) {
+        exonLines.push(
+          `<text x="${r2((cdsLeft + cdsRight) / 2)}" y="${r2(trackMidY + 1.8)}" font-size="5" font-weight="600" fill="#FFFFFF" text-anchor="middle">Ex${exonNum}</text>`
+        );
+      } else if (cdsW >= 10) {
+        exonLines.push(
+          `<text x="${r2((cdsLeft + cdsRight) / 2)}" y="${r2(trackMidY + 10.5)}" font-size="4.8" fill="#475569" text-anchor="middle">Ex${exonNum}</text>`
+        );
+      }
     }
 
-    // Compressed intron break marks (//)
+    // Subtle compressed intron break marks (only when intron gap >= 6 pt)
     for (const bx of mapper.intronBreaks) {
       exonLines.push(
-        `<line x1="${r2(bx - 1.5)}" y1="${r2(trackMidY + 4)}" x2="${r2(bx + 0.5)}" y2="${r2(trackMidY - 4)}" stroke="#64748B" stroke-width="0.6"/>`
+        `<line x1="${r2(bx - 1.2)}" y1="${r2(trackMidY + 2.8)}" x2="${r2(bx + 0.2)}" y2="${r2(trackMidY - 2.8)}" stroke="#94A3B8" stroke-width="0.5"/>`
       );
       exonLines.push(
-        `<line x1="${r2(bx + 0.5)}" y1="${r2(trackMidY + 4)}" x2="${r2(bx + 2.5)}" y2="${r2(trackMidY - 4)}" stroke="#64748B" stroke-width="0.6"/>`
+        `<line x1="${r2(bx + 0.4)}" y1="${r2(trackMidY + 2.8)}" x2="${r2(bx + 1.8)}" y2="${r2(trackMidY - 2.8)}" stroke="#94A3B8" stroke-width="0.5"/>`
       );
     }
   }
@@ -528,68 +654,110 @@ export function renderFigureSvg(
   let labelsRequested = 0;
   let labelsPlaced = 0;
   let labelsDropped = 0;
+  let drawnStemCount = plotted.length;
 
   if (spec.layout.mode === 'lollipop') {
-    const plottedPoints: Array<{ v: CoreVariant; x: number; y: number; cat: VariantConsequenceCategory; hl: boolean }> = [];
-    for (const v of plotted) {
-      const cat = classifyCoreVariant(v);
-      const hl = isHighlighted(v, highlightSet);
-      const x = mapper.mapX(v.pos);
-      const safeAf = v.af > 0 ? Math.min(1, v.af) : 1e-6;
-      const negLog = Math.min(6, Math.max(0, -Math.log10(safeAf)));
-      const y = axisBottom - (negLog / 6) * (plotH - 4);
-      const color = OKABE_ITO_PALETTE[cat].color;
-      const radius = hl ? 3.2 : cat === 'pathogenic' || cat === 'plof' ? 2.4 : 1.9;
+    interface PlottedPoint {
+      v: CoreVariant;
+      x: number;
+      y: number;
+      cat: VariantConsequenceCategory;
+      hl: boolean;
+      count: number;
+      radius: number;
+    }
+    const plottedPoints: PlottedPoint[] = [];
 
-      variantLines.push(
-        `<line x1="${r2(x)}" y1="${r2(axisBottom)}" x2="${r2(x)}" y2="${r2(y)}" stroke="${color}" stroke-width="${hl ? '1.10' : '0.60'}" stroke-opacity="${hl ? '1' : '0.65'}"/>`
-      );
-      variantLines.push(
-        `<circle cx="${r2(x)}" cy="${r2(y)}" r="${r2(radius)}" fill="${color}" stroke="${hl ? '#0F172A' : '#FFFFFF'}" stroke-width="${hl ? '0.90' : '0.40'}"/>`
-      );
-      plottedPoints.push({ v, x, y, cat, hl });
+    if (useRecurrenceLollipop) {
+      drawnStemCount = siteGroups.length;
+      for (const s of siteGroups) {
+        const x = mapper.mapX(s.pos);
+        const y = axisBottom - (s.count / Math.max(1, maxYVal)) * (plotH - 6);
+        const radius = s.hl
+          ? Math.min(4.4, 2.8 + Math.sqrt(s.count - 1) * 0.6)
+          : s.count === 1
+            ? 1.6
+            : Math.min(4.0, 2.1 + Math.sqrt(s.count - 1) * 0.65);
+        plottedPoints.push({ v: s.rep, x, y, cat: s.cat, hl: s.hl, count: s.count, radius });
+      }
+    } else {
+      for (const v of plotted) {
+        const cat = classifyCoreVariant(v);
+        const hl = isHighlighted(v, highlightSet);
+        const x = mapper.mapX(v.pos);
+        const safeAf = v.af > 0 ? Math.min(1, v.af) : 1e-6;
+        const negLog = Math.min(6, Math.max(0, -Math.log10(safeAf)));
+        const y = axisBottom - (negLog / 6) * (plotH - 4);
+        const radius = hl ? 3.3 : cat === 'pathogenic' || cat === 'plof' ? 2.3 : 1.85;
+        plottedPoints.push({ v, x, y, cat, hl, count: 1, radius });
+      }
     }
 
-    // Deterministic 1D label de-collision
-    const defaultMax = compact ? 6 : widthMm === 136 ? 10 : 14;
+    // Z-order: draw normal variants first (neutral thin gray stems, vivid Okabe-Ito heads),
+    // then highlighted variants LAST on top so hotspots are never occluded
+    const orderedDraw = [
+      ...plottedPoints.filter((p) => !p.hl),
+      ...plottedPoints.filter((p) => p.hl),
+    ];
+    for (const p of orderedDraw) {
+      const color = OKABE_ITO_PALETTE[p.cat].color;
+      const stemStroke = p.hl ? '#334155' : '#94A3B8';
+      const stemW = p.hl ? '1.00' : '0.45';
+      const stemOp = p.hl ? '1' : '0.75';
+      const fillOp = !p.hl && useRecurrenceLollipop && p.count === 1 ? ' fill-opacity="0.85"' : '';
+      variantLines.push(
+        `<line x1="${r2(p.x)}" y1="${r2(axisBottom)}" x2="${r2(p.x)}" y2="${r2(p.y)}" stroke="${stemStroke}" stroke-width="${stemW}" stroke-opacity="${stemOp}"/>`
+      );
+      variantLines.push(
+        `<circle cx="${r2(p.x)}" cy="${r2(p.y)}" r="${r2(p.radius)}" fill="${color}"${fillOp} stroke="${p.hl ? '#0F172A' : '#FFFFFF'}" stroke-width="${p.hl ? '1.05' : '0.40'}"/>`
+      );
+    }
+
+    // 2-tier deterministic 1D label de-collision
+    const defaultMax = compact ? 6 : widthMm === 136 ? 8 : 12;
     const maxLabels = spec.layout.maxLabels ?? defaultMax;
     const candidates = plottedPoints
       .filter((p) => p.hl || p.cat === 'pathogenic' || p.cat === 'likely_pathogenic' || p.cat === 'plof' || p.cat === 'missense')
       .sort((a, b) => {
         if (a.hl !== b.hl) return a.hl ? -1 : 1;
+        if (useRecurrenceLollipop && a.count !== b.count) return b.count - a.count;
         const pa = OKABE_ITO_PALETTE[a.cat].priority;
         const pb = OKABE_ITO_PALETTE[b.cat].priority;
         if (pa !== pb) return pa - pb;
         return a.v.af - b.v.af || a.v.pos - b.v.pos;
       });
 
-    // If user requested explicit highlights or there are candidates, track requested count
-    labelsRequested = highlightSet.size > 0
-      ? Math.max(candidates.filter((c) => c.hl).length, Math.min(candidates.length, maxLabels))
-      : Math.min(candidates.length, maxLabels);
+    labelsRequested =
+      highlightSet.size > 0
+        ? Math.max(candidates.filter((c) => c.hl).length, Math.min(candidates.length, maxLabels))
+        : Math.min(candidates.length, maxLabels);
 
     const targetList = candidates.slice(0, maxLabels);
-    const labelY = plotTop - 5;
-    const placedIntervals: Array<{ left: number; right: number }> = [];
+    const tierYs = [plotTop - 4.5, plotTop - 13.5];
+    const placedByTier: Array<Array<{ left: number; right: number }>> = [[], []];
 
-    // Place in priority order (highlights & pathogenic first), dropping any that collide cleanly
     for (const item of targetList) {
-      const text = shortVariantLabel(item.v);
-      const estW = Math.max(22, text.length * 3.4 + 4);
+      const baseText = shortVariantLabel(item.v);
+      const text = useRecurrenceLollipop && item.count > 1 ? `${baseText} (n=${item.count})` : baseText;
+      const estW = Math.max(20, text.length * 3.15 + 4);
       const idealCenter = Math.max(padL + estW / 2, Math.min(padL + plotW - estW / 2, item.x));
+      const offsets = [0, -estW * 0.4, estW * 0.4, -estW * 0.85, estW * 0.85];
 
-      // Try ideal position, then small deterministic nudges left/right
-      const offsets = [0, -estW * 0.45, estW * 0.45, -estW * 0.9, estW * 0.9];
       let chosenX: number | null = null;
-      for (const dx of offsets) {
-        const cx = Math.max(padL + estW / 2, Math.min(padL + plotW - estW / 2, idealCenter + dx));
-        const left = cx - estW / 2 - 2;
-        const right = cx + estW / 2 + 2;
-        const collides = placedIntervals.some((iv) => left < iv.right && right > iv.left);
-        if (!collides) {
-          chosenX = cx;
-          placedIntervals.push({ left, right });
-          break;
+      let chosenTier = 0;
+
+      outer: for (let ti = 0; ti < tierYs.length; ti++) {
+        for (const dx of offsets) {
+          const cx = Math.max(padL + estW / 2, Math.min(padL + plotW - estW / 2, idealCenter + dx));
+          const left = cx - estW / 2 - 2;
+          const right = cx + estW / 2 + 2;
+          const collides = placedByTier[ti].some((iv) => left < iv.right && right > iv.left);
+          if (!collides) {
+            chosenX = cx;
+            chosenTier = ti;
+            placedByTier[ti].push({ left, right });
+            break outer;
+          }
         }
       }
 
@@ -599,12 +767,13 @@ export function renderFigureSvg(
       }
 
       labelsPlaced++;
+      const labelY = tierYs[chosenTier];
       const color = OKABE_ITO_PALETTE[item.cat].color;
       labelLines.push(
-        `<polyline points="${r2(item.x)},${r2(item.y - 2.5)} ${r2(item.x)},${r2(labelY + 4)} ${r2(chosenX)},${r2(labelY + 1.5)}" fill="none" stroke="${color}" stroke-width="0.55" stroke-opacity="0.85"/>`
+        `<polyline points="${r2(item.x)},${r2(item.y - item.radius - 0.8)} ${r2(item.x)},${r2(labelY + 3.5)} ${r2(chosenX)},${r2(labelY + 1.4)}" fill="none" stroke="${color}" stroke-width="0.55" stroke-opacity="0.85"/>`
       );
       labelLines.push(
-        `<text x="${r2(chosenX)}" y="${r2(labelY)}" font-size="6" font-weight="${item.hl ? '700' : '600'}" fill="#0F172A" text-anchor="middle">${escXml(text)}</text>`
+        `<text x="${r2(chosenX)}" y="${r2(labelY)}" font-size="5.8" font-weight="${item.hl ? '700' : '600'}" fill="#0F172A" text-anchor="middle">${escXml(text)}</text>`
       );
     }
 
@@ -655,7 +824,7 @@ export function renderFigureSvg(
       for (const v of hlVars.slice(0, maxLabels)) {
         const x = mapper.mapX(v.pos);
         const text = shortVariantLabel(v);
-        const estW = Math.max(22, text.length * 3.4 + 4);
+        const estW = Math.max(22, text.length * 3.15 + 4);
         const cx = Math.max(padL + estW / 2, Math.min(padL + plotW - estW / 2, x));
         const left = cx - estW / 2 - 2;
         const right = cx + estW / 2 + 2;
@@ -680,21 +849,30 @@ export function renderFigureSvg(
   let lx = padL;
   let ly = legendTop + 7;
   let legendRows = 1;
-  const activeCats = Array.from(catCounts.entries()).sort(
-    (a, b) => OKABE_ITO_PALETTE[a[0]].priority - OKABE_ITO_PALETTE[b[0]].priority
-  );
-  for (const [cat, cnt] of activeCats) {
-    const meta = OKABE_ITO_PALETTE[cat];
-    const itemLabel = `${meta.label} (${cnt.toLocaleString()})`;
-    const itemW = 10 + itemLabel.length * 3.4 + 8;
+  const legendItems: Array<{ label: string; color: string; opacity?: string }> = Array.from(
+    catCounts.entries()
+  )
+    .sort((a, b) => OKABE_ITO_PALETTE[a[0]].priority - OKABE_ITO_PALETTE[b[0]].priority)
+    .map(([cat, cnt]) => ({
+      label: `${OKABE_ITO_PALETTE[cat].label} (${cnt.toLocaleString('en-US')})`,
+      color: OKABE_ITO_PALETTE[cat].color,
+    }));
+  if (hasVisibleNmd) {
+    legendItems.push({ label: 'NMD escape', color: '#FDE68A' });
+  }
+
+  for (const item of legendItems) {
+    const itemW = 10 + item.label.length * 3.1 + 8;
     if (lx > padL && lx + itemW > widthPt - padR) {
       if (legendRows >= 2) break;
       lx = padL;
       ly += 10;
       legendRows++;
     }
-    legendLines.push(`<rect x="${r2(lx)}" y="${r2(ly - 4.5)}" width="5.5" height="5.5" rx="1" fill="${meta.color}"/>`);
-    legendLines.push(`<text x="${r2(lx + 8)}" y="${r2(ly)}" font-size="6" fill="#334155">${escXml(itemLabel)}</text>`);
+    legendLines.push(
+      `<rect x="${r2(lx)}" y="${r2(ly - 4.5)}" width="5.5" height="5.5" rx="1" fill="${item.color}"${item.label === 'NMD escape' ? ' stroke="#D97706" stroke-width="0.35"' : ''}/>`
+    );
+    legendLines.push(`<text x="${r2(lx + 8)}" y="${r2(ly)}" font-size="6" fill="#334155">${escXml(item.label)}</text>`);
     lx += itemW;
   }
   if (spec.provenance) {
@@ -711,12 +889,12 @@ export function renderFigureSvg(
     );
   } else if (plotted.length === 0) {
     warnings.push(
-      `${inWindow.length.toLocaleString()} variants exist in window, but 0 passed filters. Relax passOnly, afMax, or consequences.`
+      `${inWindow.length.toLocaleString('en-US')} variants exist in window, but 0 passed filters. Relax passOnly, afMax, or consequences.`
     );
   }
-  if (spec.layout.mode === 'lollipop' && plotted.length > 500) {
+  if (spec.layout.mode === 'lollipop' && drawnStemCount > 150) {
     warnings.push(
-      `Cluttered lollipop plot (${plotted.length.toLocaleString()} variants > 500). Tighten afMax (e.g. 0.005), filter consequences (e.g. pathogenic/plof/missense), or switch to mode: "density".`
+      `Cluttered lollipop plot (${drawnStemCount.toLocaleString('en-US')} sites > 150). Tighten afMax (e.g. 0.0005), filter consequences (e.g. pathogenic/plof/missense), or switch to mode: "density".`
     );
   }
   if (labelsDropped > 0) {

@@ -74,15 +74,34 @@ function parseFirstNum(raw?: string): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
-function extractVepSummary(raw?: string): string | undefined {
+function cleanHgvsField(raw?: string): string | undefined {
   if (!raw) return undefined;
+  let s = raw.trim();
+  if (!s) return undefined;
+  try {
+    s = decodeURIComponent(s);
+  } catch {
+    s = s.replace(/%3D/gi, '=');
+  }
+  const colonIdx = s.indexOf(':');
+  if (colonIdx !== -1 && /^(ENS[TP]|NM_|NP_|XM_|XP_)/i.test(s)) {
+    s = s.slice(colonIdx + 1);
+  }
+  return s.trim() || undefined;
+}
+
+function extractVepFields(raw?: string): { vepSummary?: string; hgvsp?: string } {
+  if (!raw) return {};
   const firstTranscript = raw.split(',')[0];
   const parts = firstTranscript.split('|');
-  // Standard Ensembl VEP CSQ: Allele|Consequence|IMPACT|SYMBOL|...
+  // Standard Ensembl VEP CSQ: Allele|Consequence|IMPACT|SYMBOL|...|HGVSc(10)|HGVSp(11)
   if (parts.length >= 4) {
-    return `${parts[1] || ''}|${parts[2] || ''}|${parts[3] || ''}${parts[10] ? `|${parts[10]}` : ''}`;
+    const hgvsc = cleanHgvsField(parts[10]);
+    const hgvsp = cleanHgvsField(parts[11]);
+    const summary = `${parts[1] || ''}|${parts[2] || ''}|${parts[3] || ''}${hgvsc ? `|${hgvsc}` : ''}${hgvsp ? `|${hgvsp}` : ''}`;
+    return { vepSummary: summary, hgvsp };
   }
-  return firstTranscript.slice(0, 80);
+  return { vepSummary: firstTranscript.slice(0, 80) };
 }
 
 /**
@@ -145,7 +164,7 @@ export function parseVcfLineToVisualVariant(
   }
 
   const clnsig = info.CLNSIG;
-  const vepSummary = extractVepSummary(info.vep ?? info.CSQ ?? info.ANN);
+  const { vepSummary, hgvsp } = extractVepFields(info.vep ?? info.CSQ ?? info.ANN);
   const consequence = info.MC;
   const category = classifyVariant(clnsig, vepSummary ?? consequence);
   const meta = CATEGORY_META[category];
@@ -171,6 +190,7 @@ export function parseVcfLineToVisualVariant(
     nhomalt: parseFirstNum(info.nhomalt),
     grpmax: info.grpmax,
     vepSummary,
+    hgvsp,
     consequence,
     clnsig,
     geneInfo: info.GENEINFO,
@@ -296,8 +316,9 @@ export async function parseLocalVcfFile(
     }
 
     const clnsig = info.CLNSIG;
-    const vepSummary = extractVepSummary(info.vep ?? info.CSQ ?? info.ANN);
-    const category = classifyVariant(clnsig, vepSummary);
+    const { vepSummary, hgvsp } = extractVepFields(info.vep ?? info.CSQ ?? info.ANN);
+    const category = classifyVariant(clnsig, vepSummary ?? info.MC);
+    void hgvsp;
     const meta = CATEGORY_META[category];
 
     const afAfr = parseFirstNum(info.AF_afr ?? info.AFR_AF);
