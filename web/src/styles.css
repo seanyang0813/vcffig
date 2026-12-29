@@ -583,6 +583,68 @@ code, pre, .mono {
   color: #ffffff;
 }
 
+.vf-btn-accent {
+  background: #ecfdf5;
+  color: #065f46;
+  border-color: #10b981;
+}
+
+.vf-btn-accent:hover:not(:disabled) {
+  background: #d1fae5;
+  border-color: #059669;
+}
+
+.vf-clinvar-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+  font-size: 12px;
+}
+
+.vf-cv-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ecfdf5;
+  border: 1px solid #6ee7b7;
+  color: #065f46;
+  font-size: 10.5px;
+  font-weight: 700;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.vf-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.vf-pill.active .vf-live-dot {
+  background: #a7f3d0;
+}
+
+.vf-source-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 640px) {
   .vf-shell {
     padding: 10px 12px 36px;
@@ -590,4 +652,16 @@ code, pre, .mono {
   .vf-toolbar {
     gap: 6px;
   }
+  .vf-source-pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .vf-source-pills .vf-pill,
+  .vf-source-pills .vf-demo-label {
+    flex-shrink: 0;
+  }
 }
+

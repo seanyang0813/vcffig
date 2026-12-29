@@ -39,6 +39,13 @@ import {
   normalizeRemoteVcfUrl,
   resolveHuggingFaceCommitUrl,
 } from './lib/remoteTabix';
+import {
+  LIVE_PUBLIC_PRESETS,
+  normalizeAlleleKey,
+  queryLiveClinVarRegion,
+  type ClinVarOverlayMatch,
+  type LivePublicPreset,
+} from './lib/clinvarOverlay';
 import { PublicationSvgPanel } from './components/PublicationSvgPanel';
 
 type TabixReaderLike = LocalTabixVcfReader | RemoteTabixVcfReader;
@@ -179,9 +186,25 @@ export function App() {
   // Active data source (indexed local/remote .vcf.gz+.tbi or unindexed local .vcf/.vcf.gz)
   const [sourceName, setSourceName] = useState<string>('');
   const [activeSampleId, setActiveSampleId] = useState<string | null>(null);
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [activeRemoteUrl, setActiveRemoteUrl] = useState<string | null>(null);
   const [tabixHandle, setTabixHandle] = useState<TabixReaderLike | null>(null);
   const [localParsed, setLocalParsed] = useState<LocalVcfParseResult | null>(null);
+
+  // Live NCBI ClinVar overlay state (zero backend servers)
+  const [clinvarOverlayOn, setClinvarOverlayOn] = useState<boolean>(false);
+  const [clinvarOverlayLoading, setClinvarOverlayLoading] = useState<boolean>(false);
+  const [clinvarOverlayErr, setClinvarOverlayErr] = useState<string | null>(null);
+  const [clinvarOnlyFilter, setClinvarOnlyFilter] = useState<boolean>(false);
+  const [clinvarOverlayInfo, setClinvarOverlayInfo] = useState<{
+    matchesByKey: Map<string, ClinVarOverlayMatch>;
+    matchedCount: number;
+    pathogenicCount: number;
+    clinvarCountInWindow: number;
+    bytesRead: number;
+    elapsedMs: number;
+    assembly: 'GRCh38' | 'GRCh37';
+  } | null>(null);
 
   // Remote URL controls & CORS/Share feedback
   const [remoteUrlInput, setRemoteUrlInput] = useState<string>('');
@@ -353,7 +376,12 @@ export function App() {
       setCorsSnippet(null);
       setShareInfo(null);
       setActiveSampleId(sample.id);
+      setActivePresetId(null);
       setActiveRemoteUrl(null);
+      setClinvarOverlayOn(false);
+      setClinvarOverlayInfo(null);
+      setClinvarOnlyFilter(false);
+      setClinvarOverlayErr(null);
       try {
         const [vcfRes, tbiRes] = await Promise.all([fetch(sample.vcfUrl), fetch(sample.tbiUrl)]);
         if (!vcfRes.ok || !tbiRes.ok) {
@@ -390,6 +418,7 @@ export function App() {
         gene?: string;
         region?: string;
         assembly?: AssemblyId;
+        presetId?: string | null;
       } = {}
     ) => {
       const normalized = normalizeRemoteVcfUrl(rawUrl);
@@ -400,6 +429,11 @@ export function App() {
       setCorsSnippet(null);
       setShareInfo(null);
       setActiveSampleId(null);
+      setActivePresetId(opts.presetId ?? null);
+      setClinvarOverlayOn(false);
+      setClinvarOverlayInfo(null);
+      setClinvarOnlyFilter(false);
+      setClinvarOverlayErr(null);
 
       const token = (opts.bearerToken ?? hfTokenInput).trim();
       if (token) {
@@ -495,6 +529,17 @@ export function App() {
       }
     },
     [hfTokenInput, loadWindowFromTabix, remoteTbiInput]
+  );
+
+  const handleLoadLivePreset = useCallback(
+    (preset: LivePublicPreset) => {
+      void handleOpenRemoteUrl(preset.url, {
+        gene: preset.gene,
+        assembly: preset.assembly,
+        presetId: preset.id,
+      });
+    },
+    [handleOpenRemoteUrl]
   );
 
   const handleSharePaperLink = useCallback(async () => {
@@ -602,6 +647,11 @@ export function App() {
       if (!vcfFile) return;
 
       setActiveSampleId(null);
+      setActivePresetId(null);
+      setClinvarOverlayOn(false);
+      setClinvarOverlayInfo(null);
+      setClinvarOnlyFilter(false);
+      setClinvarOverlayErr(null);
       setLoading(true);
       try {
         if (tbiFile) {
@@ -779,13 +829,106 @@ export function App() {
     [applyWindowToLocalParsed, contig, loadWindowFromTabix, localParsed, tabixHandle]
   );
 
+  const isSourceAlreadyClinvar = Boolean(
+    activeSampleId?.startsWith('clinvar-') ||
+      activeRemoteUrl?.includes('ftp.ncbi.nlm.nih.gov/pub/clinvar')
+  );
+  const canOverlayClinvar =
+    variants.length > 0 &&
+    !isSourceAlreadyClinvar &&
+    (assembly === 'GRCh38' || assembly === 'GRCh37');
+
+  useEffect(() => {
+    if (!clinvarOverlayOn) return;
+    if (!canOverlayClinvar || (assembly !== 'GRCh38' && assembly !== 'GRCh37')) {
+      setClinvarOverlayOn(false);
+      setClinvarOverlayInfo(null);
+      setClinvarOnlyFilter(false);
+      return;
+    }
+    let cancelled = false;
+    setClinvarOverlayLoading(true);
+    setClinvarOverlayErr(null);
+
+    queryLiveClinVarRegion(assembly, contig, regionStart, regionEnd)
+      .then((res) => {
+        if (cancelled) return;
+        let matchedCount = 0;
+        let pathogenicCount = 0;
+        for (const v of variants) {
+          const hit =
+            res.matchesByKey.get(normalizeAlleleKey(v.pos, v.ref, v.alt)) ??
+            res.matchesByKey.get(`${v.pos}:${v.ref.toUpperCase()}:${v.alt.toUpperCase()}`);
+          if (hit) {
+            matchedCount += 1;
+            if (hit.category === 'pathogenic' || hit.category === 'likely_pathogenic') {
+              pathogenicCount += 1;
+            }
+          }
+        }
+        setClinvarOverlayInfo({
+          matchesByKey: res.matchesByKey,
+          matchedCount,
+          pathogenicCount,
+          clinvarCountInWindow: res.clinvarCountInWindow,
+          bytesRead: res.bytesRead,
+          elapsedMs: res.elapsedMs,
+          assembly,
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setClinvarOverlayErr(err instanceof Error ? err.message : String(err));
+        setClinvarOverlayInfo(null);
+      })
+      .finally(() => {
+        if (!cancelled) setClinvarOverlayLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [clinvarOverlayOn, canOverlayClinvar, assembly, contig, regionStart, regionEnd, variants]);
+
+  const getClinvarHit = useCallback(
+    (v: VisualVariant): ClinVarOverlayMatch | undefined => {
+      if (!clinvarOverlayOn || !clinvarOverlayInfo) return undefined;
+      return (
+        clinvarOverlayInfo.matchesByKey.get(normalizeAlleleKey(v.pos, v.ref, v.alt)) ??
+        clinvarOverlayInfo.matchesByKey.get(`${v.pos}:${v.ref.toUpperCase()}:${v.alt.toUpperCase()}`)
+      );
+    },
+    [clinvarOverlayOn, clinvarOverlayInfo]
+  );
+
+  const displayVariants = useMemo(() => {
+    if (!clinvarOverlayOn || !clinvarOverlayInfo) return variants;
+    return variants.map((v) => {
+      const hit =
+        clinvarOverlayInfo.matchesByKey.get(normalizeAlleleKey(v.pos, v.ref, v.alt)) ??
+        clinvarOverlayInfo.matchesByKey.get(`${v.pos}:${v.ref.toUpperCase()}:${v.alt.toUpperCase()}`);
+      if (!hit) return v;
+      return {
+        ...v,
+        id: v.id || hit.variationId,
+        clnsig: v.clnsig || hit.clnsig,
+        clndn: v.clndn || hit.clndn,
+        category: hit.category !== 'other' ? hit.category : v.category,
+        color: hit.category !== 'other' ? hit.color : v.color,
+      };
+    });
+  }, [variants, clinvarOverlayOn, clinvarOverlayInfo]);
+
   const filteredVariants = useMemo(() => {
-    const base = filterVisualVariants(variants, {
+    let base = filterVisualVariants(displayVariants, {
       afBucket,
       category: categoryFilter,
       passOnly,
       query: tableSearch,
     });
+    if (clinvarOverlayOn && clinvarOnlyFilter) {
+      base = base.filter((v) => Boolean(getClinvarHit(v)));
+    }
     const sorted = [...base].sort((a, b) => {
       let cmp = 0;
       if (sortKey === 'pos') cmp = a.pos - b.pos;
@@ -794,7 +937,35 @@ export function App() {
       return sortAsc ? cmp : -cmp;
     });
     return sorted;
-  }, [variants, afBucket, categoryFilter, passOnly, tableSearch, sortKey, sortAsc]);
+  }, [
+    displayVariants,
+    afBucket,
+    categoryFilter,
+    passOnly,
+    tableSearch,
+    clinvarOverlayOn,
+    clinvarOnlyFilter,
+    getClinvarHit,
+    sortKey,
+    sortAsc,
+  ]);
+
+  // Keep selectedVariant synced with enriched displayVariants / filtered list
+  useEffect(() => {
+    if (filteredVariants.length === 0) return;
+    if (!selectedVariant) {
+      setSelectedVariant(filteredVariants[0]);
+      return;
+    }
+    const match = filteredVariants.find(
+      (v) => v.index === selectedVariant.index && v.pos === selectedVariant.pos && v.alt === selectedVariant.alt
+    );
+    if (!match) {
+      setSelectedVariant(filteredVariants[0]);
+    } else if (match !== selectedVariant) {
+      setSelectedVariant(match);
+    }
+  }, [filteredVariants, selectedVariant]);
 
   const genotypeSlice = useMemo(() => {
     if (!genotypesByIndex || sampleNames.length === 0 || filteredVariants.length === 0) return null;
@@ -990,10 +1161,10 @@ export function App() {
         </div>
       </header>
 
-      {/* Compact 1-Row Source Bar when loaded (keeps track & table above the fold!) */}
+      {/* Compact Source Bar when loaded (keeps track & table above the fold!) */}
       {!showFullDropzone ? (
         <section className="vf-source-bar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', width: '100%' }}>
             <button
               type="button"
               className="vf-btn vf-btn-primary"
@@ -1018,17 +1189,31 @@ export function App() {
             >
               HF / Remote URL ▾
             </button>
+            <div className="vf-source-pills" style={{ flex: '1 1 320px' }}>
+              <span className="vf-demo-label">Samples:</span>
+              {SHOWCASE_SAMPLES.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={`vf-pill${activeSampleId === s.id ? ' active' : ''}`}
+                  onClick={() => void handleLoadShowcase(s)}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <span className="vf-demo-label">Samples:</span>
-            {SHOWCASE_SAMPLES.map((s) => (
+          <div className="vf-source-pills" style={{ width: '100%', paddingTop: 4, borderTop: '1px solid #f1f5f9' }}>
+            <span className="vf-demo-label">Live Public (0-server):</span>
+            {LIVE_PUBLIC_PRESETS.map((p) => (
               <button
-                key={s.id}
+                key={p.id}
                 type="button"
-                className={`vf-pill${activeSampleId === s.id ? ' active' : ''}`}
-                onClick={() => void handleLoadShowcase(s)}
+                className={`vf-pill${activePresetId === p.id ? ' active' : ''}`}
+                onClick={() => handleLoadLivePreset(p)}
               >
-                {s.label}
+                <span className="vf-live-dot" aria-hidden="true" />
+                {p.label}
               </button>
             ))}
           </div>
@@ -1037,7 +1222,7 @@ export function App() {
         <section className={`vf-dropzone${dragging ? ' dragging' : ''}`}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
             <div style={{ flex: 1 }} />
-            <h2 style={{ margin: 0 }}>Drop a local VCF or stream directly from Hugging Face / R2 / S3</h2>
+            <h2 style={{ margin: 0 }}>Drop a local VCF or stream directly from NCBI / AWS / Hugging Face / S3</h2>
             <div style={{ flex: 1, textAlign: 'right' }}>
               {sourceName && (
                 <button
@@ -1057,6 +1242,13 @@ export function App() {
             <code>Blob.slice()</code> or HTTP <code>Range</code>), and optional <code>.gff3</code>{' '}
             gene tracks. Zero custom formats, zero WASM, zero backend servers.
           </p>
+          <p style={{ fontSize: 12.5, marginTop: -6 }}>
+            <strong>Publishing a paper?</strong> Host your standard <code>.vcf.gz</code> + <code>.tbi</code> on{' '}
+            <strong>Hugging Face Datasets</strong> for free multi-GB storage, a mintable{' '}
+            <strong>DataCite DOI</strong>, and immutable 40-char commit SHA links — a permanent $0 interactive
+            paper viewer that never dies like a lab server (unlike Zenodo, which has no VCF preview and blocks
+            browser CORS+Range streaming).
+          </p>
           <div className="vf-drop-actions">
             <button
               type="button"
@@ -1074,7 +1266,7 @@ export function App() {
             </button>
           </div>
 
-          {/* Direct Remote URL (Hugging Face / R2 / S3) */}
+          {/* Direct Remote URL (Hugging Face / NCBI / AWS / R2 / S3) */}
           <form
             style={{
               display: 'flex',
@@ -1142,7 +1334,7 @@ export function App() {
           </details>
 
           <div className="vf-demo-row">
-            <span className="vf-demo-label">Try a standard .vcf.gz + .tbi sample:</span>
+            <span className="vf-demo-label">Bundled samples:</span>
             {SHOWCASE_SAMPLES.map((s) => (
               <button
                 key={s.id}
@@ -1151,6 +1343,20 @@ export function App() {
                 onClick={() => void handleLoadShowcase(s)}
               >
                 {s.label}
+              </button>
+            ))}
+          </div>
+          <div className="vf-demo-row" style={{ marginTop: 8 }}>
+            <span className="vf-demo-label">Live Public (0-server):</span>
+            {LIVE_PUBLIC_PRESETS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`vf-pill${activePresetId === p.id ? ' active' : ''}`}
+                onClick={() => handleLoadLivePreset(p)}
+              >
+                <span className="vf-live-dot" aria-hidden="true" />
+                {p.label}
               </button>
             ))}
           </div>
@@ -1372,6 +1578,31 @@ export function App() {
             </button>
           )}
 
+          {canOverlayClinvar && (
+            <button
+              type="button"
+              className={`vf-btn${clinvarOverlayOn ? ' vf-btn-accent' : ''}`}
+              disabled={clinvarOverlayLoading}
+              title={`Stream live official NCBI ClinVar (${assembly}) for this window and flag known Pathogenic/LP/VUS matches in your VCF`}
+              onClick={() => {
+                if (clinvarOverlayOn) {
+                  setClinvarOverlayOn(false);
+                  setClinvarOverlayInfo(null);
+                  setClinvarOnlyFilter(false);
+                  setClinvarOverlayErr(null);
+                } else {
+                  setClinvarOverlayOn(true);
+                }
+              }}
+            >
+              {clinvarOverlayLoading
+                ? 'Fetching ClinVar…'
+                : clinvarOverlayOn
+                ? '✓ Live ClinVar Overlay'
+                : '+ Overlay Live ClinVar'}
+            </button>
+          )}
+
           <button
             type="button"
             className="vf-btn vf-btn-primary"
@@ -1394,6 +1625,12 @@ export function App() {
           {statusMsg && <span>{loading ? 'Loading…' : statusMsg}</span>}
         </div>
       </section>
+
+      {clinvarOverlayErr && (
+        <div className="vf-banner vf-banner-warn">
+          <strong>Live ClinVar overlay unavailable:</strong> {clinvarOverlayErr}
+        </div>
+      )}
 
       {/* gnomAD-Parity Gene Summary KPI Strip */}
       {variants.length > 0 && (
@@ -1430,11 +1667,40 @@ export function App() {
               <div className="vf-kpi-val">{kpiStats.homozygotes.toLocaleString()}</div>
             </div>
           )}
+          {clinvarOverlayOn && clinvarOverlayInfo && (
+            <div className="vf-kpi" style={{ borderColor: '#6ee7b7', background: '#f0fdf4' }}>
+              <div className="vf-kpi-label" style={{ color: '#065f46' }}>
+                ClinVar Hits
+              </div>
+              <div className="vf-kpi-val" style={{ color: '#065f46' }}>
+                {clinvarOverlayInfo.matchedCount.toLocaleString()}
+                <span style={{ fontSize: 11.5, fontWeight: 600, marginLeft: 5, color: '#D55E00' }}>
+                  ({clinvarOverlayInfo.pathogenicCount} P/LP)
+                </span>
+              </div>
+            </div>
+          )}
         </section>
       )}
 
       {/* Interactive Genomic Tracks */}
       <section className="vf-card">
+        {clinvarOverlayOn && clinvarOverlayInfo && (
+          <div className="vf-clinvar-bar">
+            <div>
+              <strong>Live NCBI ClinVar ({clinvarOverlayInfo.assembly}) overlay:</strong>{' '}
+              {clinvarOverlayInfo.matchedCount.toLocaleString()} matched in your VCF (
+              <strong>{clinvarOverlayInfo.pathogenicCount.toLocaleString()} Pathogenic/LP</strong>) ·{' '}
+              {clinvarOverlayInfo.clinvarCountInWindow.toLocaleString()} ClinVar sites in window (
+              {(clinvarOverlayInfo.bytesRead / 1024).toFixed(0)} KB streamed ·{' '}
+              {clinvarOverlayInfo.elapsedMs.toFixed(0)} ms)
+            </div>
+            <span style={{ fontSize: 11, opacity: 0.85 }}>
+              Exact normalized (pos, REF, ALT) match on {clinvarOverlayInfo.assembly}; run{' '}
+              <code>bcftools norm</code> on multi-allelic indels for full recall.
+            </span>
+          </div>
+        )}
         <div className="vf-section-head">
           <h3>
             {activeGene
@@ -1501,18 +1767,23 @@ export function App() {
           </>
         )}
 
-        {/* Selected Variant Inspector Card (gnomAD Parity + Pin for Figure + External Links) */}
+        {/* Selected Variant Inspector Card (gnomAD Parity + Pin for Figure + Live ClinVar + External Links) */}
         {selectedVariant && (() => {
           const v = selectedVariant;
           const bareChr = v.contig.replace(/^chr/i, '');
           const pinKey = getVariantPinKey(v);
           const isPinned = pinnedIds.includes(pinKey);
+          const cvHit = getClinvarHit(v);
+          const cvVarId = cvHit?.variationId && /^\d+$/.test(cvHit.variationId)
+            ? cvHit.variationId
+            : v.id && /^\d+$/.test(v.id)
+            ? v.id
+            : undefined;
           const gnomadDataset = assembly === 'GRCh37' ? 'gnomad_r2_1' : 'gnomad_r4';
           const gnomadUrl = `https://gnomad.broadinstitute.org/variant/${bareChr}-${v.pos}-${v.ref}-${v.alt}?dataset=${gnomadDataset}`;
-          const clinvarUrl =
-            v.id && /^\d+$/.test(v.id)
-              ? `https://www.ncbi.nlm.nih.gov/clinvar/variation/${v.id}/`
-              : `https://www.ncbi.nlm.nih.gov/clinvar/?term=${bareChr}[chr]+AND+${v.pos}[${assembly === 'GRCh37' ? 'chrpos37' : 'chrpos38'}]`;
+          const clinvarUrl = cvVarId
+            ? `https://www.ncbi.nlm.nih.gov/clinvar/variation/${cvVarId}/`
+            : `https://www.ncbi.nlm.nih.gov/clinvar/?term=${bareChr}[chr]+AND+${v.pos}[${assembly === 'GRCh37' ? 'chrpos37' : 'chrpos38'}]`;
           const ucscDb = assembly === 'GRCh37' ? 'hg19' : assembly === 'mm39' ? 'mm39' : 'hg38';
           const ucscUrl = `https://genome.ucsc.edu/cgi-bin/hgTracks?db=${ucscDb}&position=chr${bareChr}:${Math.max(1, v.pos - 25)}-${v.pos + 25}`;
           const catColor = getCategoryColor(v.category, 'okabe-ito');
@@ -1547,6 +1818,11 @@ export function App() {
                     <span style={{ width: 7, height: 7, borderRadius: '50%', background: catColor }} />
                     {CATEGORY_META[v.category].label}
                   </span>
+                  {cvHit && (
+                    <span className="vf-cv-badge" title="Matched in live official NCBI ClinVar">
+                      Live ClinVar{cvHit.clnsig ? ` · ${cvHit.clnsig.replace(/_/g, ' ')}` : ''}
+                    </span>
+                  )}
                   <button
                     type="button"
                     className={`vf-pin-btn${isPinned ? ' pinned' : ''}`}
@@ -1600,7 +1876,7 @@ export function App() {
                         gnomAD ↗
                       </a>
                       <a className="vf-pill" style={{ textDecoration: 'none' }} href={clinvarUrl} target="_blank" rel="noreferrer">
-                        ClinVar ↗
+                        {cvVarId ? `ClinVar #${cvVarId} ↗` : 'ClinVar ↗'}
                       </a>
                     </>
                   )}
@@ -1635,7 +1911,7 @@ export function App() {
             )}
           </div>
           <AlleleFrequencySpectrum
-            variants={variants}
+            variants={displayVariants}
             activeBucket={afBucket}
             onSelectBucket={(b) => setAfBucket(b)}
           />
@@ -1651,7 +1927,7 @@ export function App() {
             )}
           </div>
           <ConsequenceBreakdownBar
-            variants={variants}
+            variants={displayVariants}
             activeCategory={categoryFilter}
             onSelectCategory={(c) => setCategoryFilter(c)}
             palette="okabe-ito"
@@ -1686,7 +1962,7 @@ export function App() {
       <section className="vf-card">
         <div className="vf-section-head">
           <h3>
-            Variant Table ({filteredVariants.length.toLocaleString()} / {variants.length.toLocaleString()})
+            Variant Table ({filteredVariants.length.toLocaleString()} / {displayVariants.length.toLocaleString()})
           </h3>
           <div className="vf-toolbar">
             <input
@@ -1704,6 +1980,16 @@ export function App() {
               />
               PASS only
             </label>
+            {clinvarOverlayOn && clinvarOverlayInfo && (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13, fontWeight: 600, color: '#065f46' }}>
+                <input
+                  type="checkbox"
+                  checked={clinvarOnlyFilter}
+                  onChange={(e) => setClinvarOnlyFilter(e.target.checked)}
+                />
+                ClinVar hits only
+              </label>
+            )}
             <button
               type="button"
               className="vf-btn"
@@ -1767,6 +2053,7 @@ export function App() {
                 const isSel = selectedVariant?.pos === v.pos && selectedVariant?.alt === v.alt;
                 const isPinned = pinnedIds.includes(getVariantPinKey(v));
                 const okabeCol = getCategoryColor(v.category, 'okabe-ito');
+                const cvHit = getClinvarHit(v);
                 return (
                   <tr
                     key={`${v.index}-${v.pos}-${v.alt}`}
@@ -1810,7 +2097,14 @@ export function App() {
                       <span className="vf-cat-dot" style={{ background: okabeCol }} />
                       {CATEGORY_META[v.category].label}
                     </td>
-                    <td>{v.clnsig || v.vepSummary || v.consequence || '—'}</td>
+                    <td>
+                      {cvHit && (
+                        <span className="vf-cv-badge" title="Matched in live NCBI ClinVar">
+                          CV
+                        </span>
+                      )}
+                      {v.clnsig || v.vepSummary || v.consequence || '—'}
+                    </td>
                   </tr>
                 );
               })}

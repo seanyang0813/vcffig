@@ -1,22 +1,36 @@
 # vcffig
 
-**MIT Licensed · Drop a Local `.vcf.gz` (+ `.tbi`), Get a Filterable Variant Table & Illustrator-Ready Publication SVG**
+**MIT Licensed · Drop a Local `.vcf.gz` (+ `.tbi`), Overlay Live NCBI ClinVar, & Export Illustrator-Ready Publication SVGs**
 
-- **Live Static App (\$0, 100% client-side — 0 bytes uploaded):** https://seanyang0813.github.io/vcffig/
+- **Live Static App ($0, 100% client-side — 0 bytes uploaded):** https://seanyang0813.github.io/vcffig/
 - **Zero custom binary formats.** Works directly on standard `.vcf`, `.vcf.gz`, `.vcf.gz` + `.tbi`, and optional `.gff3` files.
-- **Zero WASM / zero `MEMORY64`.** Runs natively in Chrome, Firefox, Safari, and iOS with instant `Blob.slice()` Tabix seeking on multi-GB local VCFs.
+- **Zero WASM / zero `MEMORY64`.** Runs natively in Chrome, Firefox, Safari, and iOS with instant `Blob.slice()` and HTTP `Range` Tabix seeking on multi-GB VCFs.
 
 ---
 
 ## What It Does
 
-1. **Browser Studio (`web/`)**
+1. **Local-First Browser Explorer + 1-Click Live NCBI ClinVar Overlay (`web/`)**
    - Drag and drop an unindexed `.vcf` / `.vcf.gz` (streaming BGZF decompression, up to ~150 MB) or select `.vcf.gz` + `.tbi` together for instant multi-GB random-access gene seeking via `Blob.slice()`.
-   - Prebuilt canonical gene tracks for **GRCh38**, **GRCh37**, and **mm39** (74 commonly studied genes offline + live Ensembl REST fallback for any other human/mouse gene), plus drag-and-drop **`.gff3`** for any non-human species.
-   - Interactive exon track (UTR vs. CDS + 55 bp NMD-escape zone), drag-to-zoom lollipop track, AF spectrum & consequence cross-filters, sample genotype matrix, and sortable **Variant Table** with **CSV** and **Filtered `.vcf`** export.
-   - **Download Publication SVG** panel wired directly to `@vcffig/svg-core`: journal column widths (`89mm` / `136mm` / `180mm`), `lollipop` or `density` mode, `linear` or `compressed` introns, Okabe-Ito colorblind-safe palette, 5 flat semantic Illustrator `<g id="layer-*">` layers, **0 `<clipPath>`** wrappers, editable `Arial, Helvetica, sans-serif` `<text>` (never outlined), and deterministic 1D label de-collision.
+   - **1-Click Live NCBI ClinVar Overlay:** Click **`+ Overlay Live ClinVar`** on any GRCh38 or GRCh37 VCF to stream just the active gene window (`~20–200 KB`) from official live NCBI ClinVar (`ftp.ncbi.nlm.nih.gov`), automatically flagging matched Pathogenic/LP/VUS variants across the KPI bar, Inspector (with direct ClinVar variation links), Variant Table (`ClinVar hits only`), and Publication SVG.
+   - **gnomAD-style Gene Summary & Inspector:** Gene KPI strip, `Density` | `Lollipop` track toggle, exon UTR/CDS + 55 bp NMD-escape zone, inline Population Ancestry AF bars (`AFR`/`AMR`/`EAS`/`NFE`/`SAS`), VEP (`vep`/`CSQ`) + SnpEff (`ANN`) parsing, sample genotype matrix, and sortable **Variant Table** with **Pin-to-Figure (`★`)**, **CSV**, and **Filtered `.vcf`** export.
+   - **Publication Figure Studio (`@vcffig/svg-core`):** Journal column widths (`89mm` / `136mm` / `180mm`), `lollipop` or `density` mode, `linear` or `compressed` introns, Okabe-Ito colorblind-safe palette, 5 flat semantic Illustrator `<g id="layer-*">` layers, **0 `<clipPath>`** wrappers, editable `Arial, Helvetica, sans-serif` `<text>`, deterministic label de-collision, **300-DPI PNG** download, and 1-click **Figure Caption** copy.
 
-2. **Headless CLI (`vcf-fig`) — Byte-Identical to Browser Export**
+2. **Live Zero-Backend Public Reference Streaming (NCBI · AWS · Hugging Face)**
+   - Built-in 1-click presets stream directly from verified `206 Partial Content` + `CORS: *` public archives with **0 backend servers** and **0 `HEAD` requests**:
+     - **NCBI ClinVar GRCh38 & GRCh37** (full-genome live `202 MB` releases — search any of 20,000+ human genes)
+     - **AWS Open Data 1000 Genomes** (`chr21`, `218 MB`)
+     - **Hugging Face Datasets** multi-GB genomics repos (e.g. `powellgenomicslab/scancestry-reference-data` gnomAD v3.1 `649 MB`, `Cloufield/GWASLab-Reference` 1000G EUR `3.35 GB`)
+
+3. **Permanent $0 Interactive Paper Viewer via Hugging Face Datasets**
+   - University lab browsers routinely go offline 2 years after a postdoc graduates, and **Zenodo** currently has no VCF preview and blocks direct browser streaming (`zenodo/zenodo#2593`: Range and CORS are split across separate endpoints).
+   - Hosting a paper's standard `.vcf.gz` + `.tbi` on **Hugging Face Datasets** gives labs **free multi-GB storage**, a mintable **DataCite DOI** per revision, and direct browser streaming in `vcffig` via URL query parameters (including embargoed private repos via `#hf_token=...` scrubbed into `sessionStorage`):
+     ```text
+     https://seanyang0813.github.io/vcffig/?url=https://huggingface.co/datasets/<org>/<repo>/resolve/<commit_sha>/cohort.vcf.gz&gene=BRCA1&assembly=GRCh38
+     ```
+   - Click **"Share Paper Link (Pin SHA)"** to auto-resolve `/resolve/main/` → an immutable 40-character Hugging Face commit SHA so published manuscript links never drift.
+
+4. **Headless CLI (`vcf-fig`) & Coding-Agent Skill ([`SKILL.md`](./SKILL.md)) — Byte-Identical to Browser Export**
    ```bash
    # Build packages once
    npm --prefix packages/svg-core install && npm --prefix packages/svg-core run build
@@ -35,17 +49,6 @@
      --preview fig.png \
      --report json
    ```
-
-3. **Direct Hugging Face / Remote URL Viewer (Zero Backend Servers)**
-   - Open any public (or private via `#hf_token=...`) standard `.vcf.gz` + `.tbi` hosted on **Hugging Face Datasets**, **Cloudflare R2**, or **S3** directly via URL query parameters:
-     ```text
-     https://seanyang0813.github.io/vcffig/?url=https://huggingface.co/datasets/<org>/<repo>/resolve/<commit_sha>/cohort.vcf.gz&gene=BRCA1&assembly=GRCh38
-     ```
-   - Uses single CORS-safelisted `Range: bytes=start-end` GETs only (**zero `HEAD` requests**, Safari/Xet-safe).
-   - Click **"Share Paper Link (Pin SHA)"** to auto-resolve `/resolve/main/` → an immutable 40-character Hugging Face commit SHA so published paper figures never drift.
-
-4. **Coding-Agent Skill ([`SKILL.md`](./SKILL.md))**
-   - Gives LLM coding agents a closed render → inspect `RenderReport.warnings` + `fig.png` → refine filters/mode → deliver editable `.svg` workflow.
 
 ---
 
@@ -68,7 +71,7 @@ vcffig/
 │   ├── svg-core/   # @vcffig/svg-core — DOM-free Illustrator SVG renderer, gene tracks & RenderReport
 │   ├── vcf-core/   # @vcffig/vcf-core — Standard BGZF/VCF parser, VariantSource & interactive widgets
 │   └── vcf-fig/    # @vcffig/cli      — Headless vcf-fig CLI + @resvg/resvg-js PNG rasterizer
-├── web/            # Static React + Vite researcher studio (0 WASM, 3 standard .vcf.gz samples)
+├── web/            # Static React + Vite researcher studio (0 WASM, bundled + live public presets)
 └── SKILL.md        # Coding-agent closed-loop figure generation guide
 ```
 

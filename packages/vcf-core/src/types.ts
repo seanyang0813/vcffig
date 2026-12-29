@@ -127,7 +127,7 @@ export function filterVisualVariants(
     if (category !== 'all' && v.category !== category) continue;
     if (bucketDef && !bucketDef.test(v)) continue;
     if (q) {
-      const hay = `${v.pos} ${v.ref}>${v.alt} ${v.filter} ${v.vepSummary ?? ''} ${v.clnsig ?? ''} ${v.geneInfo ?? ''} ${v.clndn ?? ''}`.toLowerCase();
+      const hay = `${v.pos} ${v.id ?? ''} ${v.ref}>${v.alt} ${v.hgvsp ?? ''} ${v.consequence ?? ''} ${v.filter} ${v.vepSummary ?? ''} ${v.clnsig ?? ''} ${v.geneInfo ?? ''} ${v.clndn ?? ''}`.toLowerCase();
       if (!hay.includes(q)) continue;
     }
     out.push(v);
