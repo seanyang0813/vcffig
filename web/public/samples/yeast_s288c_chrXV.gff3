@@ -1,0 +1,18 @@
+##gff-version 3
+##sequence-region chrXV 1 1091291
+chrXV	SGD	gene	564476	566191	.	-	.	ID=YOR128C;Name=ADE2;Note=Phosphoribosylaminoimidazole carboxylase
+chrXV	SGD	mRNA	564476	566191	.	-	.	ID=YOR128C_mRNA;Parent=YOR128C;Name=ADE2
+chrXV	SGD	exon	564476	566191	.	-	.	ID=YOR128C_ex1;Parent=YOR128C_mRNA
+chrXV	SGD	CDS	564550	566110	.	-	0	ID=YOR128C_cds1;Parent=YOR128C_mRNA
+chrXV	SGD	gene	712800	715100	.	+	.	ID=YML056C;Name=IMD4;Note=Inosine monophosphate dehydrogenase (multi-exon demo)
+chrXV	SGD	mRNA	712800	715100	.	+	.	ID=YML056C_mRNA;Parent=YML056C;Name=IMD4
+chrXV	SGD	exon	712800	713180	.	+	.	ID=YML056C_ex1;Parent=YML056C_mRNA
+chrXV	SGD	CDS	712890	713180	.	+	0	ID=YML056C_cds1;Parent=YML056C_mRNA
+chrXV	SGD	exon	713520	714120	.	+	.	ID=YML056C_ex2;Parent=YML056C_mRNA
+chrXV	SGD	CDS	713520	714120	.	+	0	ID=YML056C_cds2;Parent=YML056C_mRNA
+chrXV	SGD	exon	714480	715100	.	+	.	ID=YML056C_ex3;Parent=YML056C_mRNA
+chrXV	SGD	CDS	714480	714980	.	+	0	ID=YML056C_cds3;Parent=YML056C_mRNA
+chrXV	SGD	gene	721946	722608	.	+	.	ID=YOR202W;Name=HIS3;Note=Imidazoleglycerol-phosphate dehydratase
+chrXV	SGD	mRNA	721946	722608	.	+	.	ID=YOR202W_mRNA;Parent=YOR202W;Name=HIS3
+chrXV	SGD	exon	721946	722608	.	+	.	ID=YOR202W_ex1;Parent=YOR202W_mRNA
+chrXV	SGD	CDS	721990	722570	.	+	0	ID=YOR202W_cds1;Parent=YOR202W_mRNA

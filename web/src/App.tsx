@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   contigsMatch,
   findGeneOverlappingRegion,
@@ -48,6 +48,102 @@ import {
 } from './lib/clinvarOverlay';
 import { PublicationSvgPanel } from './components/PublicationSvgPanel';
 
+const MemoDensitySvg = memo(function MemoDensitySvg({ html }: { html: string }) {
+  return (
+    <div
+      className="vf-track-wrap"
+      style={{ display: 'flex', justifyContent: 'center' }}
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+});
+const MemoAfSpectrum = memo(AlleleFrequencySpectrum);
+const MemoConsequenceBar = memo(ConsequenceBreakdownBar);
+
+const MemoVariantRows = memo(function MemoVariantRows({
+  rows,
+  selectedPos,
+  selectedAlt,
+  pinnedSet,
+  getVariantPinKey,
+  getClinvarHit,
+  onSelect,
+  onTogglePin,
+}: {
+  rows: VisualVariant[];
+  selectedPos: number | null;
+  selectedAlt: string | null;
+  pinnedSet: Set<string>;
+  getVariantPinKey: (v: VisualVariant) => string;
+  getClinvarHit: (v: VisualVariant) => ClinVarOverlayMatch | undefined;
+  onSelect: (v: VisualVariant) => void;
+  onTogglePin: (v: VisualVariant) => void;
+}) {
+  return (
+    <tbody>
+      {rows.map((v) => {
+        const isSel = selectedPos === v.pos && selectedAlt === v.alt;
+        const isPinned = pinnedSet.has(getVariantPinKey(v));
+        const okabeCol = getCategoryColor(v.category, 'okabe-ito');
+        const cvHit = getClinvarHit(v);
+        return (
+          <tr
+            key={`${v.index}-${v.pos}-${v.alt}`}
+            className={isSel ? 'selected' : undefined}
+            onClick={() => onSelect(v)}
+          >
+            <td>
+              <button
+                type="button"
+                className={`vf-pin-btn${isPinned ? ' pinned' : ''}`}
+                aria-label={isPinned ? `Unpin ${v.pos}` : `Pin ${v.pos}`}
+                title={isPinned ? 'Unpin from Publication SVG' : 'Pin for Publication SVG'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTogglePin(v);
+                }}
+              >
+                {isPinned ? '★' : '☆'}
+              </button>
+            </td>
+            <td className="mono">
+              {v.contig}:{v.pos.toLocaleString()}
+            </td>
+            <td className="mono">{v.id || '.'}</td>
+            <td className="mono">
+              {v.ref.length > 10 ? `${v.ref.slice(0, 8)}…` : v.ref}&gt;
+              {v.alt.length > 10 ? `${v.alt.slice(0, 8)}…` : v.alt}
+            </td>
+            <td className="mono" style={{ color: '#0f766e', fontWeight: v.hgvsp ? 600 : 400 }}>
+              {v.hgvsp || '—'}
+            </td>
+            <td className="mono">
+              {v.ac !== undefined && v.an !== undefined
+                ? `${v.ac.toLocaleString()} / ${v.an.toLocaleString()}`
+                : '—'}
+            </td>
+            <td className="mono">
+              {v.af === 0 ? '0' : v.af < 0.001 ? v.af.toExponential(2) : v.af.toFixed(4)}
+            </td>
+            <td>
+              <span className="vf-cat-dot" style={{ background: okabeCol }} />
+              {CATEGORY_META[v.category].label}
+            </td>
+            <td>
+              {cvHit && (
+                <span className="vf-cv-badge" title="Matched in live NCBI ClinVar">
+                  CV
+                </span>
+              )}
+              {v.clnsig || v.vepSummary || v.consequence || '—'}
+            </td>
+          </tr>
+        );
+      })}
+    </tbody>
+  );
+});
+
 type TabixReaderLike = LocalTabixVcfReader | RemoteTabixVcfReader;
 const HF_TOKEN_STORAGE_KEY = 'vcffig_hf_token';
 
@@ -56,6 +152,7 @@ interface ShowcaseSample {
   label: string;
   vcfUrl: string;
   tbiUrl: string;
+  gff3Url?: string;
   assembly: AssemblyId;
   gene: string;
   contig: string;
@@ -118,6 +215,18 @@ const SHOWCASE_SAMPLES: ShowcaseSample[] = [
     contig: 'chr21',
     start: 25866039,
     end: 26185281,
+  },
+  {
+    id: 'yeast-gff3',
+    label: 'Yeast chrXV (.gff3 Demo · 4 KB)',
+    vcfUrl: './samples/yeast_s288c_chrXV.vcf.bgz',
+    tbiUrl: './samples/yeast_s288c_chrXV.vcf.bgz.tbi',
+    gff3Url: './samples/yeast_s288c_chrXV.gff3',
+    assembly: 'custom',
+    gene: 'IMD4',
+    contig: 'chrXV',
+    start: 712680,
+    end: 715220,
   },
 ];
 
@@ -383,11 +492,19 @@ export function App() {
       setClinvarOnlyFilter(false);
       setClinvarOverlayErr(null);
       try {
-        const [vcfRes, tbiRes] = await Promise.all([fetch(sample.vcfUrl), fetch(sample.tbiUrl)]);
+        const [vcfRes, tbiRes, gff3Res] = await Promise.all([
+          fetch(sample.vcfUrl),
+          fetch(sample.tbiUrl),
+          sample.gff3Url ? fetch(sample.gff3Url) : Promise.resolve(null),
+        ]);
         if (!vcfRes.ok || !tbiRes.ok) {
           throw new Error(`Could not fetch sample ${sample.label} (${vcfRes.status}/${tbiRes.status})`);
         }
-        const [vcfBlob, tbiBlob] = await Promise.all([vcfRes.blob(), tbiRes.blob()]);
+        const [vcfBlob, tbiBlob, gff3Text] = await Promise.all([
+          vcfRes.blob(),
+          tbiRes.blob(),
+          gff3Res && gff3Res.ok ? gff3Res.text() : Promise.resolve(null),
+        ]);
         const vcfFile = new File([vcfBlob], sample.vcfUrl.split('/').pop() || 'sample.vcf.gz');
         const tbiFile = new File([tbiBlob], sample.tbiUrl.split('/').pop() || 'sample.vcf.gz.tbi');
 
@@ -397,8 +514,18 @@ export function App() {
         setSourceName(vcfFile.name);
         setAssembly(sample.assembly);
         setGeneQuery(sample.gene);
-        const found = lookupCanonicalGene(sample.gene, sample.assembly);
-        setActiveGene(found ? toWidgetGeneModel(found) : undefined);
+        let resolvedGene: GeneModel | undefined;
+        if (gff3Text) {
+          const parsedGenes = parseGff3GeneModels(gff3Text);
+          setCustomGenes(parsedGenes);
+          resolvedGene =
+            parsedGenes.find((g) => g.symbol.toUpperCase() === sample.gene.toUpperCase()) ??
+            parsedGenes[0];
+        } else {
+          const found = lookupCanonicalGene(sample.gene, sample.assembly);
+          resolvedGene = found ? toWidgetGeneModel(found) : undefined;
+        }
+        setActiveGene(resolvedGene);
         setInitialBounds({ start: sample.start, end: sample.end });
         await loadWindowFromTabix(handle, sample.contig, sample.start, sample.end);
       } catch (err) {
@@ -919,12 +1046,14 @@ export function App() {
     });
   }, [variants, clinvarOverlayOn, clinvarOverlayInfo]);
 
+  const deferredTableSearch = useDeferredValue(tableSearch);
+
   const filteredVariants = useMemo(() => {
     let base = filterVisualVariants(displayVariants, {
       afBucket,
       category: categoryFilter,
       passOnly,
-      query: tableSearch,
+      query: deferredTableSearch,
     });
     if (clinvarOverlayOn && clinvarOnlyFilter) {
       base = base.filter((v) => Boolean(getClinvarHit(v)));
@@ -942,7 +1071,7 @@ export function App() {
     afBucket,
     categoryFilter,
     passOnly,
-    tableSearch,
+    deferredTableSearch,
     clinvarOverlayOn,
     clinvarOnlyFilter,
     getClinvarHit,
@@ -1011,8 +1140,19 @@ export function App() {
     };
   }, [filteredVariants]);
 
+  const [tableLimit, setTableLimit] = useState<number>(100);
+  useEffect(() => {
+    setTableLimit(100);
+  }, [filteredVariants]);
+
+  const visibleTableRows = useMemo(
+    () => filteredVariants.slice(0, tableLimit),
+    [filteredVariants, tableLimit]
+  );
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+
   const densityPreviewSvg = useMemo(() => {
-    if (trackViewMode !== 'density' || filteredVariants.length === 0) return null;
+    if (filteredVariants.length === 0) return null;
     try {
       const canonical: CanonicalGeneModel | undefined =
         activeGene && activeGene.exons.length > 0
@@ -1068,7 +1208,7 @@ export function App() {
     } catch {
       return null;
     }
-  }, [trackViewMode, filteredVariants, activeGene, assembly, contig, regionStart, regionEnd, pinnedIds]);
+  }, [filteredVariants, activeGene, assembly, contig, regionStart, regionEnd, pinnedIds]);
 
   const downloadBlob = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
@@ -1733,11 +1873,7 @@ export function App() {
         </div>
 
         {trackViewMode === 'density' && densityPreviewSvg ? (
-          <div
-            className="vf-track-wrap"
-            style={{ display: 'flex', justifyContent: 'center' }}
-            dangerouslySetInnerHTML={{ __html: densityPreviewSvg }}
-          />
+          <MemoDensitySvg html={densityPreviewSvg} />
         ) : (
           <>
             {activeGene && (
@@ -1910,10 +2046,10 @@ export function App() {
               </button>
             )}
           </div>
-          <AlleleFrequencySpectrum
+          <MemoAfSpectrum
             variants={displayVariants}
             activeBucket={afBucket}
-            onSelectBucket={(b) => setAfBucket(b)}
+            onSelectBucket={setAfBucket}
           />
         </section>
 
@@ -1926,10 +2062,10 @@ export function App() {
               </button>
             )}
           </div>
-          <ConsequenceBreakdownBar
+          <MemoConsequenceBar
             variants={displayVariants}
             activeCategory={categoryFilter}
-            onSelectCategory={(c) => setCategoryFilter(c)}
+            onSelectCategory={setCategoryFilter}
             palette="okabe-ito"
           />
         </section>
@@ -2048,73 +2184,31 @@ export function App() {
                 <th>ClinSig / Consequence</th>
               </tr>
             </thead>
-            <tbody>
-              {filteredVariants.slice(0, 500).map((v) => {
-                const isSel = selectedVariant?.pos === v.pos && selectedVariant?.alt === v.alt;
-                const isPinned = pinnedIds.includes(getVariantPinKey(v));
-                const okabeCol = getCategoryColor(v.category, 'okabe-ito');
-                const cvHit = getClinvarHit(v);
-                return (
-                  <tr
-                    key={`${v.index}-${v.pos}-${v.alt}`}
-                    className={isSel ? 'selected' : undefined}
-                    onClick={() => setSelectedVariant(v)}
-                  >
-                    <td>
-                      <button
-                        type="button"
-                        className={`vf-pin-btn${isPinned ? ' pinned' : ''}`}
-                        aria-label={isPinned ? `Unpin ${v.pos}` : `Pin ${v.pos}`}
-                        title={isPinned ? 'Unpin from Publication SVG' : 'Pin for Publication SVG'}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          togglePinVariant(v);
-                        }}
-                      >
-                        {isPinned ? '★' : '☆'}
-                      </button>
-                    </td>
-                    <td className="mono">
-                      {v.contig}:{v.pos.toLocaleString()}
-                    </td>
-                    <td className="mono">{v.id || '.'}</td>
-                    <td className="mono">
-                      {v.ref.length > 10 ? `${v.ref.slice(0, 8)}…` : v.ref}&gt;
-                      {v.alt.length > 10 ? `${v.alt.slice(0, 8)}…` : v.alt}
-                    </td>
-                    <td className="mono" style={{ color: '#0f766e', fontWeight: v.hgvsp ? 600 : 400 }}>
-                      {v.hgvsp || '—'}
-                    </td>
-                    <td className="mono">
-                      {v.ac !== undefined && v.an !== undefined
-                        ? `${v.ac.toLocaleString()} / ${v.an.toLocaleString()}`
-                        : '—'}
-                    </td>
-                    <td className="mono">
-                      {v.af === 0 ? '0' : v.af < 0.001 ? v.af.toExponential(2) : v.af.toFixed(4)}
-                    </td>
-                    <td>
-                      <span className="vf-cat-dot" style={{ background: okabeCol }} />
-                      {CATEGORY_META[v.category].label}
-                    </td>
-                    <td>
-                      {cvHit && (
-                        <span className="vf-cv-badge" title="Matched in live NCBI ClinVar">
-                          CV
-                        </span>
-                      )}
-                      {v.clnsig || v.vepSummary || v.consequence || '—'}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
+            <MemoVariantRows
+              rows={visibleTableRows}
+              selectedPos={selectedVariant?.pos ?? null}
+              selectedAlt={selectedVariant?.alt ?? null}
+              pinnedSet={pinnedSet}
+              getVariantPinKey={getVariantPinKey}
+              getClinvarHit={getClinvarHit}
+              onSelect={setSelectedVariant}
+              onTogglePin={togglePinVariant}
+            />
           </table>
         </div>
-        {filteredVariants.length > 500 && (
-          <div className="vf-meta" style={{ marginTop: 6 }}>
-            Showing first 500 rows in table; CSV, VCF, and Publication SVG exports include all{' '}
-            {filteredVariants.length.toLocaleString()} filtered variants.
+        {filteredVariants.length > tableLimit && (
+          <div className="vf-meta" style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span>
+              Showing {visibleTableRows.length.toLocaleString()} of {filteredVariants.length.toLocaleString()}{' '}
+              rows; CSV, VCF, and Publication SVG exports include all filtered variants.
+            </span>
+            <button
+              type="button"
+              className="vf-pill"
+              onClick={() => setTableLimit((n) => Math.min(filteredVariants.length, n + 100))}
+            >
+              Show 100 more
+            </button>
           </div>
         )}
       </section>

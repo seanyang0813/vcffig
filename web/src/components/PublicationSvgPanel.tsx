@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import {
   OKABE_ITO_PALETTE,
   classifyCoreVariant,
@@ -138,10 +138,13 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
   );
 
   const canonicalGene = useMemo(() => toCanonicalGene(gene, assembly), [gene, assembly]);
+  const deferredTitleStr = useDeferredValue(titleStr);
+  const deferredAfMaxStr = useDeferredValue(afMaxStr);
+  const deferredHighlightStr = useDeferredValue(highlightStr);
 
   const spec: FigureSpec = useMemo(() => {
-    const afNum = afMaxStr.trim() ? Number.parseFloat(afMaxStr.trim()) : undefined;
-    const highlightIds = highlightStr
+    const afNum = deferredAfMaxStr.trim() ? Number.parseFloat(deferredAfMaxStr.trim()) : undefined;
+    const highlightIds = deferredHighlightStr
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
@@ -162,7 +165,7 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
         intronScale,
         maxLabels,
       },
-      title: titleStr.trim() || initialTitle,
+      title: deferredTitleStr.trim() || initialTitle,
       provenance: `vcffig svg-core · ${widthMm}mm · ${mode} · ${intronScale} introns · Okabe-Ito palette`,
     };
   }, [
@@ -172,14 +175,14 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
     canonicalGene,
     assembly,
     passOnly,
-    afMaxStr,
+    deferredAfMaxStr,
     selectedCats,
-    highlightStr,
+    deferredHighlightStr,
     widthMm,
     mode,
     intronScale,
     maxLabels,
-    titleStr,
+    deferredTitleStr,
     initialTitle,
   ]);
 
@@ -190,6 +193,20 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
       return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
     }
   }, [spec, coreVariants, canonicalGene]);
+
+  const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!rendered.ok) {
+      setPreviewBlobUrl(null);
+      return;
+    }
+    const blob = new Blob([rendered.data.svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    setPreviewBlobUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [rendered]);
 
   const cliCommand = useMemo(() => {
     const fileArg = sourceLabel || 'input.vcf.gz';
@@ -731,7 +748,7 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
             </div>
           )}
 
-          {/* Live Vector Preview */}
+          {/* Live Vector Preview (Blob URL <img> avoids 30k SVG DOM nodes in Lollipop mode) */}
           <div
             style={{
               border: '1px solid #cbd5e1',
@@ -742,13 +759,19 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
               display: 'flex',
               justifyContent: 'center',
             }}
-            dangerouslySetInnerHTML={{
-              __html:
-                previewFit === 'fit'
-                  ? rendered.data.svg.replace(/<svg /, '<svg style="width:100%;max-width:740px;height:auto;" ')
-                  : rendered.data.svg.replace(/<svg /, '<svg style="max-width:100%;height:auto;" '),
-            }}
-          />
+          >
+            {previewBlobUrl && (
+              <img
+                src={previewBlobUrl}
+                alt="Publication figure preview"
+                style={
+                  previewFit === 'fit'
+                    ? { width: '100%', maxWidth: 740, height: 'auto', display: 'block' }
+                    : { width: `${widthMm}mm`, maxWidth: 'none', height: 'auto', display: 'block' }
+                }
+              />
+            )}
+          </div>
         </>
       ) : (
         <div role="alert" style={{ padding: 10, borderRadius: 6, background: '#fef2f2', color: '#991b1b', fontSize: 12.5 }}>

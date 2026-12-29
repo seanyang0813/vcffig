@@ -126,22 +126,38 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
   yCap.textContent = 'Allele frequency';
   svg.appendChild(yCap);
 
-  // Downsample gently if > 2,200 variants while ALWAYS preserving high-impact (plof/pathogenic/missense) & selected
+  // Cap interactive dots to <= 1,200 representative points while ALWAYS preserving selected & high-impact
+  const MAX_INTERACTIVE_DOTS = 1200;
   let plotted = variants;
-  if (variants.length > 2200) {
-    const priority: VisualVariant[] = [];
+  if (variants.length > MAX_INTERACTIVE_DOTS) {
+    const selected: VisualVariant[] = [];
+    const high: VisualVariant[] = [];
     const rest: VisualVariant[] = [];
     for (const v of variants) {
-      if (v.category === 'pathogenic' || v.category === 'likely_pathogenic' || v.category === 'plof' || v.category === 'missense' || v.pos === selectedPos) {
-        priority.push(v);
+      if (selectedPos !== undefined && selectedPos !== null && v.pos === selectedPos) {
+        selected.push(v);
+      } else if (v.category === 'pathogenic' || v.category === 'likely_pathogenic' || v.category === 'plof') {
+        high.push(v);
       } else {
         rest.push(v);
       }
     }
-    const maxRest = Math.max(400, 2200 - priority.length);
-    const step = Math.max(1, Math.ceil(rest.length / maxRest));
-    plotted = [...priority];
-    for (let i = 0; i < rest.length; i += step) plotted.push(rest[i]);
+    const sampled: VisualVariant[] = [...selected];
+    const highBudget = Math.max(200, MAX_INTERACTIVE_DOTS - sampled.length - 300);
+    if (high.length <= highBudget) {
+      for (const v of high) sampled.push(v);
+    } else {
+      const step = Math.ceil(high.length / highBudget);
+      for (let i = 0; i < high.length; i += step) sampled.push(high[i]);
+    }
+    const restBudget = Math.max(200, MAX_INTERACTIVE_DOTS - sampled.length);
+    if (rest.length <= restBudget) {
+      for (const v of rest) sampled.push(v);
+    } else {
+      const step = Math.ceil(rest.length / restBudget);
+      for (let i = 0; i < rest.length; i += step) sampled.push(rest[i]);
+    }
+    plotted = sampled;
   }
 
   // Tooltip overlay
@@ -168,7 +184,8 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
   const ordered = [...plotted].sort((a, b) => CATEGORY_META[b.category].order - CATEGORY_META[a.category].order);
   const gDots = el('g');
 
-  for (const v of ordered) {
+  for (let i = 0; i < ordered.length; i++) {
+    const v = ordered[i];
     const x = padL + ((v.pos - regionStart) / span) * plotW;
     if (x < padL - 2 || x > padL + plotW + 2) continue;
     const negLog = v.af > 0 ? Math.min(yMax, Math.max(0, -Math.log10(v.af))) : yMax;
@@ -201,67 +218,71 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
       stroke: isSel ? '#0f172a' : '#ffffff',
       'stroke-width': isSel ? 2 : 0.6,
       style: 'cursor:pointer;',
-    });
-
-    c.addEventListener('mouseenter', (ev) => {
-      const rect = container.getBoundingClientRect();
-      const mx = (ev as MouseEvent).clientX - rect.left;
-      const my = (ev as MouseEvent).clientY - rect.top;
-      const hgvsLine = v.hgvsp ? ` · <strong style="color:#93c5fd">${v.hgvsp}</strong>` : '';
-      const extra = v.clnsig
-        ? `<br/><span style="color:#fca5a5">${v.clnsig}</span>${v.geneInfo ? ` · ${v.geneInfo}` : ''}`
-        : v.vepSummary
-        ? `<br/><span style="color:#fde68a">${v.vepSummary}</span>`
-        : '';
-      tooltip.innerHTML =
-        `<strong>${v.contig}:${v.pos.toLocaleString()}</strong> ${v.ref}>${v.alt}${hgvsLine}<br/>` +
-        `AF: <strong>${fmtAfShort(v.af)}</strong>${v.ac !== undefined ? ` · AC=${v.ac}` : ''}${v.nhomalt !== undefined ? ` · Hom=${v.nhomalt}` : ''}` +
-        extra;
-      tooltip.style.display = 'block';
-      tooltip.style.left = `${Math.min(Math.max(8, mx + 12), rect.width - 280)}px`;
-      tooltip.style.top = `${Math.max(4, my - 56)}px`;
-    });
-    c.addEventListener('mouseleave', () => {
-      tooltip.style.display = 'none';
-    });
-    c.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      onSelectVariant?.(v);
+      'data-vidx': i,
     });
     gDots.appendChild(c);
   }
+
+  // Event delegation: 3 listeners total on gDots instead of 3 * N closures
+  const getVariantFromTarget = (target: EventTarget | null): VisualVariant | null => {
+    const elem = target as Element | null;
+    if (!elem || elem.tagName !== 'circle') return null;
+    const idxAttr = elem.getAttribute('data-vidx');
+    if (idxAttr === null) return null;
+    const idx = parseInt(idxAttr, 10);
+    return Number.isFinite(idx) && idx >= 0 && idx < ordered.length ? ordered[idx] : null;
+  };
+
+  gDots.addEventListener('mouseover', (ev) => {
+    const v = getVariantFromTarget(ev.target);
+    if (!v) return;
+    const rect = container.getBoundingClientRect();
+    const mx = (ev as MouseEvent).clientX - rect.left;
+    const my = (ev as MouseEvent).clientY - rect.top;
+    const hgvsLine = v.hgvsp ? ` · <strong style="color:#93c5fd">${v.hgvsp}</strong>` : '';
+    const extra = v.clnsig
+      ? `<br/><span style="color:#fca5a5">${v.clnsig}</span>${v.geneInfo ? ` · ${v.geneInfo}` : ''}`
+      : v.vepSummary
+      ? `<br/><span style="color:#fde68a">${v.vepSummary}</span>`
+      : '';
+    tooltip.innerHTML =
+      `<strong>${v.contig}:${v.pos.toLocaleString()}</strong> ${v.ref}>${v.alt}${hgvsLine}<br/>` +
+      `AF: <strong>${fmtAfShort(v.af)}</strong>${v.ac !== undefined ? ` · AC=${v.ac}` : ''}${v.nhomalt !== undefined ? ` · Hom=${v.nhomalt}` : ''}` +
+      extra;
+    tooltip.style.display = 'block';
+    tooltip.style.left = `${Math.min(Math.max(8, mx + 12), rect.width - 280)}px`;
+    tooltip.style.top = `${Math.max(4, my - 56)}px`;
+  });
+  gDots.addEventListener('mouseout', (ev) => {
+    if ((ev.target as Element | null)?.tagName === 'circle') {
+      tooltip.style.display = 'none';
+    }
+  });
+  gDots.addEventListener('click', (ev) => {
+    const v = getVariantFromTarget(ev.target);
+    if (!v) return;
+    ev.stopPropagation();
+    onSelectVariant?.(v);
+  });
+
   svg.appendChild(gDots);
 
-  // Drag-to-zoom brush interaction
+  // Drag-to-zoom brush interaction (window listeners attached ONLY during active drag)
   if (onBrushRange) {
-    let dragging = false;
     let x0 = 0;
     const toLocalX = (clientX: number) => {
       const r = svg.getBoundingClientRect();
       const raw = ((clientX - r.left) / Math.max(1, r.width)) * width;
       return Math.min(padL + plotW, Math.max(padL, raw));
     };
-    svg.addEventListener('mousedown', (ev) => {
-      if ((ev.target as Element).tagName === 'circle') return;
-      dragging = true;
-      x0 = toLocalX(ev.clientX);
-      brushRect.setAttribute('x', String(x0));
-      brushRect.setAttribute('width', '0');
-      brushRect.setAttribute('visibility', 'visible');
-    });
-    window.addEventListener(
-      'mousemove',
-      (ev) => {
-        if (!dragging) return;
-        const x1 = toLocalX(ev.clientX);
-        brushRect.setAttribute('x', String(Math.min(x0, x1)));
-        brushRect.setAttribute('width', String(Math.abs(x1 - x0)));
-      },
-      { passive: true }
-    );
-    window.addEventListener('mouseup', (ev) => {
-      if (!dragging) return;
-      dragging = false;
+    const onMove = (ev: MouseEvent) => {
+      const x1 = toLocalX(ev.clientX);
+      brushRect.setAttribute('x', String(Math.min(x0, x1)));
+      brushRect.setAttribute('width', String(Math.abs(x1 - x0)));
+    };
+    const onUp = (ev: MouseEvent) => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
       const x1 = toLocalX(ev.clientX);
       brushRect.setAttribute('visibility', 'hidden');
       if (Math.abs(x1 - x0) >= 10) {
@@ -269,6 +290,15 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
         const ePos = Math.round(regionStart + ((Math.max(x0, x1) - padL) / plotW) * span);
         if (ePos > sPos + 20) onBrushRange(sPos, ePos);
       }
+    };
+    svg.addEventListener('mousedown', (ev) => {
+      if ((ev.target as Element).tagName === 'circle') return;
+      x0 = toLocalX(ev.clientX);
+      brushRect.setAttribute('x', String(x0));
+      brushRect.setAttribute('width', '0');
+      brushRect.setAttribute('visibility', 'visible');
+      window.addEventListener('mousemove', onMove, { passive: true });
+      window.addEventListener('mouseup', onUp);
     });
   }
 

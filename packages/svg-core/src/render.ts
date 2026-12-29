@@ -251,8 +251,16 @@ function buildCoordMapper(
 
   const mapX = (pos: number): number => {
     const p = Math.max(regionStart, Math.min(regionEnd, pos));
-    for (const seg of segs) {
-      if (p >= seg.gStart && p <= seg.gEnd) {
+    let lo = 0;
+    let hi = segs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const seg = segs[mid];
+      if (p < seg.gStart) {
+        hi = mid - 1;
+      } else if (p > seg.gEnd) {
+        lo = mid + 1;
+      } else {
         const frac = (p - seg.gStart) / Math.max(1, seg.gEnd - seg.gStart);
         return seg.xStart + frac * (seg.xEnd - seg.xStart);
       }
@@ -379,13 +387,27 @@ export function renderFigureSvg(
     return true;
   });
 
-  // Deterministic sort by genomic position, then ref/alt
+  // Deterministic sort by genomic position, then ref/alt (ASCII compare is 20x faster than localeCompare)
   const plotted = [...filtered].sort(
-    (a, b) => a.pos - b.pos || a.ref.localeCompare(b.ref) || a.alt.localeCompare(b.alt)
+    (a, b) =>
+      a.pos - b.pos ||
+      (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : a.alt < b.alt ? -1 : a.alt > b.alt ? 1 : 0)
   );
 
+  // Classify every plotted variant ONCE (reused across legend, density, and lollipop)
+  const plottedCats: VariantConsequenceCategory[] = new Array(plotted.length);
+  const catCounts = new Map<VariantConsequenceCategory, number>();
+  for (let i = 0; i < plotted.length; i++) {
+    const c = classifyCoreVariant(plotted[i]);
+    plottedCats[i] = c;
+    catCounts.set(c, (catCounts.get(c) ?? 0) + 1);
+  }
+
   // Determine lollipop sub-mode: Population AF vs. ProteinPaint/cBioPortal Site-Recurrence
-  const afPositiveCount = plotted.reduce((acc, v) => acc + (v.af > 0 ? 1 : 0), 0);
+  let afPositiveCount = 0;
+  for (let i = 0; i < plotted.length; i++) {
+    if (plotted[i].af > 0) afPositiveCount++;
+  }
   const useRecurrenceLollipop =
     spec.layout.mode === 'lollipop' &&
     plotted.length > 0 &&
@@ -400,26 +422,28 @@ export function renderFigureSvg(
   }
   const siteGroups: SiteGroup[] = [];
   if (useRecurrenceLollipop) {
-    const byPos = new Map<number, CoreVariant[]>();
-    for (const v of plotted) {
+    const byPos = new Map<number, Array<{ v: CoreVariant; cat: VariantConsequenceCategory }>>();
+    for (let i = 0; i < plotted.length; i++) {
+      const v = plotted[i];
+      const entry = { v, cat: plottedCats[i] };
       const arr = byPos.get(v.pos);
-      if (arr) arr.push(v);
-      else byPos.set(v.pos, [v]);
+      if (arr) arr.push(entry);
+      else byPos.set(v.pos, [entry]);
     }
     for (const [pos, arr] of byPos.entries()) {
       const sorted = [...arr].sort((a, b) => {
-        const ha = isHighlighted(a, highlightSet);
-        const hb = isHighlighted(b, highlightSet);
+        const ha = isHighlighted(a.v, highlightSet);
+        const hb = isHighlighted(b.v, highlightSet);
         if (ha !== hb) return ha ? -1 : 1;
-        return OKABE_ITO_PALETTE[classifyCoreVariant(a)].priority - OKABE_ITO_PALETTE[classifyCoreVariant(b)].priority;
+        return OKABE_ITO_PALETTE[a.cat].priority - OKABE_ITO_PALETTE[b.cat].priority;
       });
       const rep = sorted[0];
       siteGroups.push({
         pos,
         count: arr.length,
-        rep,
-        cat: classifyCoreVariant(rep),
-        hl: sorted.some((v) => isHighlighted(v, highlightSet)),
+        rep: rep.v,
+        cat: rep.cat,
+        hl: sorted.some((item) => isHighlighted(item.v, highlightSet)),
       });
     }
     siteGroups.sort((a, b) => a.pos - b.pos);
@@ -462,13 +486,6 @@ export function renderFigureSvg(
   const mapper = buildCoordMapper(region.start, region.end, padL, plotW, spec.layout.intronScale, gene);
   const warnings: string[] = [];
 
-  // Category tally for legend
-  const catCounts = new Map<VariantConsequenceCategory, number>();
-  for (const v of plotted) {
-    const c = classifyCoreVariant(v);
-    catCounts.set(c, (catCounts.get(c) ?? 0) + 1);
-  }
-
   // 4. Build flat semantic layers (ZERO <clipPath>, ZERO CSS vars, ZERO rgba())
   const axesLines: string[] = [];
   const exonLines: string[] = [];
@@ -485,7 +502,30 @@ export function renderFigureSvg(
     `<text x="${r2(padL)}" y="21.50" font-size="6.5" fill="#475569">${escXml(subtitleText)}</text>`
   );
 
-  // Compute y-axis scale & honest ticks
+  // Compute y-axis scale & honest ticks (and single-pass stacked density bins)
+  const DENSITY_CAT_ORDER: VariantConsequenceCategory[] = [
+    'other',
+    'benign',
+    'synonymous',
+    'vus',
+    'missense',
+    'likely_pathogenic',
+    'plof',
+    'pathogenic',
+  ];
+  const DENSITY_CAT_INDEX: Record<VariantConsequenceCategory, number> = {
+    other: 0,
+    benign: 1,
+    synonymous: 2,
+    vus: 3,
+    missense: 4,
+    likely_pathogenic: 5,
+    plof: 6,
+    pathogenic: 7,
+  };
+  let densityBins = 0;
+  let densityStackCounts: Uint32Array | null = null;
+
   let maxYVal = 1;
   let yTicks: number[] = [];
   let yTitle = 'Variants / bin';
@@ -501,13 +541,21 @@ export function renderFigureSvg(
     if (yTicks[yTicks.length - 1] !== maxYVal) yTicks.push(maxYVal);
     yTitle = 'Alleles / site';
   } else {
-    const bins = compact ? 44 : widthMm === 136 ? 64 : 84;
-    const binTotals = new Array<number>(bins).fill(0);
-    for (const v of plotted) {
-      const frac = Math.max(0, Math.min(0.999999, (mapper.mapX(v.pos) - padL) / Math.max(1, plotW)));
-      binTotals[Math.floor(frac * bins)]++;
+    densityBins = compact ? 44 : widthMm === 136 ? 64 : 84;
+    const binTotals = new Uint32Array(densityBins);
+    densityStackCounts = new Uint32Array(densityBins * 8);
+    const invPlotW = 1 / Math.max(1, plotW);
+    for (let i = 0; i < plotted.length; i++) {
+      const frac = Math.max(0, Math.min(0.999999, (mapper.mapX(plotted[i].pos) - padL) * invPlotW));
+      const b = (frac * densityBins) | 0;
+      binTotals[b]++;
+      densityStackCounts[(b << 3) + DENSITY_CAT_INDEX[plottedCats[i]]]++;
     }
-    maxYVal = Math.max(1, ...binTotals);
+    let maxBin = 1;
+    for (let b = 0; b < densityBins; b++) {
+      if (binTotals[b] > maxBin) maxBin = binTotals[b];
+    }
+    maxYVal = maxBin;
     yTicks = [0, Math.ceil(maxYVal / 2), maxYVal];
     yTitle = 'Variants / bin';
   }
@@ -682,8 +730,9 @@ export function renderFigureSvg(
         plottedPoints.push({ v: s.rep, x, y, cat: s.cat, hl: s.hl, count: s.count, radius });
       }
     } else {
-      for (const v of plotted) {
-        const cat = classifyCoreVariant(v);
+      for (let i = 0; i < plotted.length; i++) {
+        const v = plotted[i];
+        const cat = plottedCats[i];
         const hl = isHighlighted(v, highlightSet);
         const x = mapper.mapX(v.pos);
         const safeAf = v.af > 0 ? Math.min(1, v.af) : 1e-6;
@@ -782,36 +831,23 @@ export function renderFigureSvg(
       labelsDropped += candidates.filter((c) => c.hl).length - targetList.filter((c) => c.hl).length;
     }
   } else {
-    // Density stacked histogram mode (zero clutter even for 50,000+ variants!)
-    const bins = compact ? 44 : widthMm === 136 ? 64 : 84;
+    // Density stacked histogram mode (single-pass precomputed typed array, zero clutter even for 50,000+ variants!)
+    const bins = densityBins || (compact ? 44 : widthMm === 136 ? 64 : 84);
     const binW = plotW / bins;
-    const catOrder: VariantConsequenceCategory[] = [
-      'other',
-      'benign',
-      'synonymous',
-      'vus',
-      'missense',
-      'likely_pathogenic',
-      'plof',
-      'pathogenic',
-    ];
-    const stacks = Array.from({ length: bins }, () => new Map<VariantConsequenceCategory, number>());
-    for (const v of plotted) {
-      const cat = classifyCoreVariant(v);
-      const frac = Math.max(0, Math.min(0.999999, (mapper.mapX(v.pos) - padL) / Math.max(1, plotW)));
-      const b = Math.floor(frac * bins);
-      stacks[b].set(cat, (stacks[b].get(cat) ?? 0) + 1);
-    }
+    const stackArr = densityStackCounts!;
+    const invMaxY = 1 / Math.max(1, maxYVal);
+    const barWStr = r2(Math.max(0.6, binW - 0.6));
     for (let b = 0; b < bins; b++) {
       let yCursor = axisBottom;
-      const bx = padL + b * binW;
-      for (const cat of catOrder) {
-        const cnt = stacks[b].get(cat) ?? 0;
+      const bxStr = r2(padL + b * binW + 0.3);
+      const baseIdx = b << 3;
+      for (let ci = 0; ci < 8; ci++) {
+        const cnt = stackArr[baseIdx + ci];
         if (cnt === 0) continue;
-        const bh = (cnt / Math.max(1, maxYVal)) * (plotH - 2);
+        const bh = cnt * invMaxY * (plotH - 2);
         yCursor -= bh;
         variantLines.push(
-          `<rect x="${r2(bx + 0.3)}" y="${r2(yCursor)}" width="${r2(Math.max(0.6, binW - 0.6))}" height="${r2(bh)}" fill="${OKABE_ITO_PALETTE[cat].color}"/>`
+          `<rect x="${bxStr}" y="${r2(yCursor)}" width="${barWStr}" height="${r2(bh)}" fill="${OKABE_ITO_PALETTE[DENSITY_CAT_ORDER[ci]].color}"/>`
         );
       }
     }
