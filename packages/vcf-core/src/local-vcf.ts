@@ -90,14 +90,17 @@ function cleanHgvsField(raw?: string): string | undefined {
   return s.trim() || undefined;
 }
 
-function extractVepFields(raw?: string): { vepSummary?: string; hgvsp?: string } {
+function extractVepFields(info: Record<string, string>): { vepSummary?: string; hgvsp?: string } {
+  const isVep = Boolean(info.vep || info.CSQ);
+  const raw = info.vep ?? info.CSQ ?? info.ANN;
   if (!raw) return {};
   const firstTranscript = raw.split(',')[0];
   const parts = firstTranscript.split('|');
-  // Standard Ensembl VEP CSQ: Allele|Consequence|IMPACT|SYMBOL|...|HGVSc(10)|HGVSp(11)
+  // Ensembl VEP CSQ: Allele|Consequence|IMPACT|SYMBOL|...|HGVSc(10)|HGVSp(11)
+  // SnpEff ANN:      Allele|Annotation|Impact|Gene|...|HGVS.c(9)|HGVS.p(10)
   if (parts.length >= 4) {
-    const hgvsc = cleanHgvsField(parts[10]);
-    const hgvsp = cleanHgvsField(parts[11]);
+    const hgvsc = cleanHgvsField(isVep ? parts[10] : parts[9]);
+    const hgvsp = cleanHgvsField(isVep ? parts[11] : parts[10]);
     const summary = `${parts[1] || ''}|${parts[2] || ''}|${parts[3] || ''}${hgvsc ? `|${hgvsc}` : ''}${hgvsp ? `|${hgvsp}` : ''}`;
     return { vepSummary: summary, hgvsp };
   }
@@ -164,7 +167,7 @@ export function parseVcfLineToVisualVariant(
   }
 
   const clnsig = info.CLNSIG;
-  const { vepSummary, hgvsp } = extractVepFields(info.vep ?? info.CSQ ?? info.ANN);
+  const { vepSummary, hgvsp } = extractVepFields(info);
   const consequence = info.MC;
   const category = classifyVariant(clnsig, vepSummary ?? consequence);
   const meta = CATEGORY_META[category];
@@ -316,9 +319,9 @@ export async function parseLocalVcfFile(
     }
 
     const clnsig = info.CLNSIG;
-    const { vepSummary, hgvsp } = extractVepFields(info.vep ?? info.CSQ ?? info.ANN);
-    const category = classifyVariant(clnsig, vepSummary ?? info.MC);
-    void hgvsp;
+    const { vepSummary, hgvsp } = extractVepFields(info);
+    const consequence = info.MC;
+    const category = classifyVariant(clnsig, vepSummary ?? consequence);
     const meta = CATEGORY_META[category];
 
     const afAfr = parseFirstNum(info.AF_afr ?? info.AFR_AF);
@@ -338,6 +341,7 @@ export async function parseLocalVcfFile(
       index: idx,
       contig,
       pos,
+      id: cols[2] && cols[2] !== '.' ? cols[2] : undefined,
       ref,
       alt,
       filter,
@@ -347,6 +351,8 @@ export async function parseLocalVcfFile(
       nhomalt: parseFirstNum(info.nhomalt),
       grpmax: info.grpmax,
       vepSummary,
+      hgvsp,
+      consequence,
       clnsig,
       geneInfo: info.GENEINFO,
       clndn: info.CLNDN,

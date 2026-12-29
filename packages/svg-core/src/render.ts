@@ -100,16 +100,17 @@ export function classifyCoreVariant(v: CoreVariant): VariantConsequenceCategory 
 function computeNmdEscapeIntervals(gene: CanonicalGeneModel): Array<[number, number]> {
   const n = gene.exons.length;
   if (n === 0) return [];
+  const asc = [...gene.exons].sort((a, b) => a[0] - b[0]);
   const out: Array<[number, number]> = [];
   const clipToCds = (s: number, e: number): [number, number] | null => {
     const cs = gene.cdsStart !== undefined ? Math.max(s, gene.cdsStart) : s;
     const ce = gene.cdsEnd !== undefined ? Math.min(e, gene.cdsEnd) : e;
     return ce >= cs ? [cs, ce] : null;
   };
-  const last = gene.exons[n - 1];
+  const last = gene.strand === 1 ? asc[n - 1] : asc[0];
   out.push(clipToCds(last[0], last[1]) ?? last);
   if (n >= 2) {
-    const penult = gene.exons[n - 2];
+    const penult = gene.strand === 1 ? asc[n - 2] : asc[1];
     if (gene.strand === 1) {
       const c = clipToCds(Math.max(penult[0], penult[1] - 54), penult[1]);
       if (c) out.push(c);

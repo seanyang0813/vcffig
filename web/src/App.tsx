@@ -5,6 +5,7 @@ import {
   listBuiltinGenes,
   lookupCanonicalGene,
   parseRegionString,
+  renderFigureSvg,
   suggestSimilarGenes,
   type AssemblyId,
   type CanonicalGeneModel,
@@ -14,6 +15,7 @@ import {
   exportVariantsToCsv,
   exportVariantsToVcf,
   filterVisualVariants,
+  getCategoryColor,
   parseGff3GeneModels,
   parseLocalVcfFile,
   type AfBucketId,
@@ -24,6 +26,7 @@ import {
 } from '@vcffig/vcf-core';
 import {
   AlleleFrequencySpectrum,
+  AncestryComparisonChart,
   ConsequenceBreakdownBar,
   GeneExonTrack,
   GenotypeHaplotypeStrip,
@@ -234,9 +237,21 @@ export function App() {
   const [sortKey, setSortKey] = useState<SortKey>('pos');
   const [sortAsc, setSortAsc] = useState<boolean>(true);
 
-  // Modals
+  // Modals & studio UX toggles
   const [showSvgModal, setShowSvgModal] = useState<boolean>(false);
   const [showCliModal, setShowCliModal] = useState<boolean>(false);
+  const [sourcePanelExpanded, setSourcePanelExpanded] = useState<boolean>(false);
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
+  const [trackViewMode, setTrackViewMode] = useState<'lollipop' | 'density'>('lollipop');
+
+  const getVariantPinKey = useCallback((v: VisualVariant) => v.id || String(v.pos), []);
+  const togglePinVariant = useCallback(
+    (v: VisualVariant) => {
+      const key = getVariantPinKey(v);
+      setPinnedIds((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+    },
+    [getVariantPinKey]
+  );
 
   const builtinGeneList = useMemo(() => listBuiltinGenes(assembly), [assembly]);
 
@@ -287,6 +302,9 @@ export function App() {
         setSampleNames(handle.sampleNames);
         setGenotypesByIndex(res.genotypesByIndex);
         setSelectedVariant(res.variants[0] ?? null);
+        setPinnedIds([]);
+        setTrackViewMode(res.variants.length > 500 ? 'density' : 'lollipop');
+        setSourcePanelExpanded(false);
         const isRemote = handle instanceof RemoteTabixVcfReader;
         const suffix = isRemote
           ? `${(res.bytesRead / 1024).toFixed(1)} KB streamed in ${res.sliceOps} Range reqs · 0 backend servers`
@@ -790,6 +808,97 @@ export function App() {
     return { variants: sliceVars, genotypes: rows };
   }, [filteredVariants, genotypesByIndex, sampleNames]);
 
+  const kpiStats = useMemo(() => {
+    let highImpact = 0;
+    let missense = 0;
+    let synonymous = 0;
+    let singletons = 0;
+    let homozygotes = 0;
+    let hasHomField = false;
+    for (const v of filteredVariants) {
+      if (v.category === 'pathogenic' || v.category === 'likely_pathogenic' || v.category === 'plof') {
+        highImpact++;
+      } else if (v.category === 'missense') {
+        missense++;
+      } else if (v.category === 'synonymous') {
+        synonymous++;
+      }
+      if (v.ac !== undefined ? v.ac <= 1 : v.af === 0) singletons++;
+      if (v.nhomalt !== undefined) {
+        hasHomField = true;
+        homozygotes += v.nhomalt;
+      }
+    }
+    return {
+      total: filteredVariants.length,
+      highImpact,
+      missense,
+      synonymous,
+      singletons,
+      homozygotes,
+      hasHomField,
+    };
+  }, [filteredVariants]);
+
+  const densityPreviewSvg = useMemo(() => {
+    if (trackViewMode !== 'density' || filteredVariants.length === 0) return null;
+    try {
+      const canonical: CanonicalGeneModel | undefined =
+        activeGene && activeGene.exons.length > 0
+          ? {
+              symbol: activeGene.symbol,
+              transcript: activeGene.transcript,
+              assembly:
+                activeGene.assembly === 'GRCh38' || activeGene.assembly === 'GRCh37' || activeGene.assembly === 'mm39'
+                  ? activeGene.assembly
+                  : assembly,
+              contig: activeGene.contig,
+              start: Math.min(...activeGene.exons.map((e) => e[0])),
+              end: Math.max(...activeGene.exons.map((e) => e[1])),
+              strand: activeGene.strand,
+              cdsStart: activeGene.cdsStart,
+              cdsEnd: activeGene.cdsEnd,
+              exons: activeGene.exons,
+            }
+          : undefined;
+      const res = renderFigureSvg(
+        {
+          region: { contig, start: regionStart, end: regionEnd },
+          ...(canonical ? { gene: canonical.symbol } : {}),
+          assembly,
+          filters: { ...(pinnedIds.length > 0 ? { highlightIds: pinnedIds } : {}) },
+          layout: {
+            widthMm: 180,
+            mode: 'density',
+            intronScale: canonical && canonical.exons.length >= 2 ? 'compressed' : 'linear',
+          },
+          title: activeGene
+            ? `${activeGene.symbol} (${activeGene.transcript} · ${assembly})`
+            : `${contig}:${regionStart.toLocaleString('en-US')}–${regionEnd.toLocaleString('en-US')}`,
+        },
+        filteredVariants.map((v) => ({
+          contig: v.contig,
+          pos: v.pos,
+          id: v.id,
+          ref: v.ref,
+          alt: v.alt,
+          filter: v.filter,
+          af: v.af,
+          ac: v.ac,
+          an: v.an,
+          clnsig: v.clnsig,
+          vepSummary: v.vepSummary,
+          hgvsp: v.hgvsp,
+          consequence: v.consequence,
+        })),
+        { gene: canonical }
+      );
+      return res.svg.replace(/<svg /, '<svg style="width:100%;height:auto;max-height:360px;" ');
+    } catch {
+      return null;
+    }
+  }, [trackViewMode, filteredVariants, activeGene, assembly, contig, regionStart, regionEnd, pinnedIds]);
+
   const downloadBlob = (content: string, filename: string, mime: string) => {
     const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
@@ -808,8 +917,55 @@ export function App() {
     }
   };
 
+  const showFullDropzone = !sourceName || sourcePanelExpanded;
+
   return (
-    <div className="vf-shell">
+    <div
+      className="vf-shell"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!dragging) setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragging(false);
+        if (e.dataTransfer.files?.length) void handleFiles(e.dataTransfer.files);
+      }}
+    >
+      {dragging && (
+        <div className="vf-drop-overlay">
+          <div className="vf-drop-overlay-card">
+            Drop <code>.vcf</code> / <code>.vcf.gz</code> (+ <code>.tbi</code>) or <code>.gff3</code> anywhere
+          </div>
+        </div>
+      )}
+
+      {/* Hidden file inputs always mounted for 1-click access from compact bar or dropzone */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept=".vcf,.gz,.bgz,.tbi,.gff,.gff3"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          if (e.target.files?.length) void handleFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={gffInputRef}
+        type="file"
+        accept=".gff,.gff3"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          if (e.target.files?.length) void handleFiles(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
       <header className="vf-header">
         <div className="vf-brand">
           <h1>vcffig</h1>
@@ -834,146 +990,172 @@ export function App() {
         </div>
       </header>
 
-      {/* Above-the-fold dropzone + Direct Remote URL (HF / R2 / S3) */}
-      <section
-        className={`vf-dropzone${dragging ? ' dragging' : ''}`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragging(false);
-          if (e.dataTransfer.files?.length) void handleFiles(e.dataTransfer.files);
-        }}
-      >
-        <h2>Drop a local VCF or stream directly from Hugging Face / R2 / S3</h2>
-        <p>
-          Supports unindexed <code>.vcf</code> / <code>.vcf.gz</code> (up to ~150 MB), paired{' '}
-          <code>.vcf.gz</code> + <code>.tbi</code> (instant multi-GB seeking via{' '}
-          <code>Blob.slice()</code> or HTTP <code>Range</code>), and optional <code>.gff3</code>{' '}
-          gene tracks. Zero custom formats, zero WASM, zero backend servers.
-        </p>
-        <div className="vf-drop-actions">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept=".vcf,.gz,.bgz,.tbi,.gff,.gff3"
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              if (e.target.files?.length) void handleFiles(e.target.files);
-              e.target.value = '';
-            }}
-          />
-          <button
-            type="button"
-            className="vf-btn vf-btn-primary"
-            onClick={() => fileInputRef.current?.click()}
-          >
-            Select .vcf.gz (+ .tbi)
-          </button>
-          <input
-            ref={gffInputRef}
-            type="file"
-            accept=".gff,.gff3"
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              if (e.target.files?.length) void handleFiles(e.target.files);
-              e.target.value = '';
-            }}
-          />
-          <button
-            type="button"
-            className="vf-btn"
-            onClick={() => gffInputRef.current?.click()}
-          >
-            + Add .gff3 Gene Track
-          </button>
-        </div>
-
-        {/* Direct Remote URL (Hugging Face / R2 / S3) */}
-        <form
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            justifyContent: 'center',
-            gap: 8,
-            maxWidth: 820,
-            margin: '0 auto 10px',
-          }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (remoteUrlInput.trim()) void handleOpenRemoteUrl(remoteUrlInput);
-          }}
-        >
-          <input
-            className="vf-input"
-            style={{ flex: '1 1 360px' }}
-            aria-label="Remote VCF URL"
-            value={remoteUrlInput}
-            onChange={(e) => setRemoteUrlInput(e.target.value)}
-            placeholder="https://huggingface.co/datasets/<org>/<repo>/resolve/main/file.vcf.gz (or hf:org/repo/file.vcf.gz)"
-          />
-          <button
-            type="submit"
-            className="vf-btn"
-            disabled={loading || !remoteUrlInput.trim()}
-          >
-            Open URL
-          </button>
-        </form>
-        <details style={{ maxWidth: 820, margin: '0 auto 12px', textAlign: 'left', fontSize: 12.5 }}>
-          <summary style={{ cursor: 'pointer', color: 'var(--muted)', fontWeight: 600 }}>
-            Advanced remote options (explicit <code>.tbi</code> URL for presigned S3, or private HF token)
-          </summary>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
-            <input
-              className="vf-input"
-              style={{ flex: '1 1 300px' }}
-              aria-label="Optional explicit .tbi URL"
-              value={remoteTbiInput}
-              onChange={(e) => setRemoteTbiInput(e.target.value)}
-              placeholder="Optional explicit .tbi URL (default: <vcf-url>.tbi)"
-            />
-            <input
-              className="vf-input"
-              type="password"
-              style={{ flex: '1 1 220px' }}
-              aria-label="Private Hugging Face read-only token"
-              value={hfTokenInput}
-              onChange={(e) => {
-                setHfTokenInput(e.target.value);
-                try {
-                  if (e.target.value.trim()) {
-                    sessionStorage.setItem(HF_TOKEN_STORAGE_KEY, e.target.value.trim());
-                  } else {
-                    sessionStorage.removeItem(HF_TOKEN_STORAGE_KEY);
-                  }
-                } catch {
-                  // ignore
-                }
-              }}
-              placeholder="Private HF read-only token (sessionStorage only)"
-            />
-          </div>
-        </details>
-
-        <div className="vf-demo-row">
-          <span className="vf-demo-label">Try a standard .vcf.gz + .tbi sample:</span>
-          {SHOWCASE_SAMPLES.map((s) => (
+      {/* Compact 1-Row Source Bar when loaded (keeps track & table above the fold!) */}
+      {!showFullDropzone ? (
+        <section className="vf-source-bar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <button
-              key={s.id}
               type="button"
-              className={`vf-pill${activeSampleId === s.id ? ' active' : ''}`}
-              onClick={() => void handleLoadShowcase(s)}
+              className="vf-btn vf-btn-primary"
+              style={{ padding: '5px 11px', fontSize: 12.5 }}
+              onClick={() => fileInputRef.current?.click()}
             >
-              {s.label}
+              Open .vcf.gz (+ .tbi)
             </button>
-          ))}
-        </div>
-      </section>
+            <button
+              type="button"
+              className="vf-btn"
+              style={{ padding: '5px 10px', fontSize: 12.5 }}
+              onClick={() => gffInputRef.current?.click()}
+            >
+              + .gff3
+            </button>
+            <button
+              type="button"
+              className="vf-btn"
+              style={{ padding: '5px 10px', fontSize: 12.5 }}
+              onClick={() => setSourcePanelExpanded(true)}
+            >
+              HF / Remote URL ▾
+            </button>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span className="vf-demo-label">Samples:</span>
+            {SHOWCASE_SAMPLES.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className={`vf-pill${activeSampleId === s.id ? ' active' : ''}`}
+                onClick={() => void handleLoadShowcase(s)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      ) : (
+        <section className={`vf-dropzone${dragging ? ' dragging' : ''}`}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <div style={{ flex: 1 }} />
+            <h2 style={{ margin: 0 }}>Drop a local VCF or stream directly from Hugging Face / R2 / S3</h2>
+            <div style={{ flex: 1, textAlign: 'right' }}>
+              {sourceName && (
+                <button
+                  type="button"
+                  className="vf-btn"
+                  style={{ padding: '4px 9px', fontSize: 12 }}
+                  onClick={() => setSourcePanelExpanded(false)}
+                >
+                  Collapse ▲
+                </button>
+              )}
+            </div>
+          </div>
+          <p>
+            Supports unindexed <code>.vcf</code> / <code>.vcf.gz</code> (up to ~150 MB), paired{' '}
+            <code>.vcf.gz</code> + <code>.tbi</code> (instant multi-GB seeking via{' '}
+            <code>Blob.slice()</code> or HTTP <code>Range</code>), and optional <code>.gff3</code>{' '}
+            gene tracks. Zero custom formats, zero WASM, zero backend servers.
+          </p>
+          <div className="vf-drop-actions">
+            <button
+              type="button"
+              className="vf-btn vf-btn-primary"
+              onClick={() => fileInputRef.current?.click()}
+            >
+              Select .vcf.gz (+ .tbi)
+            </button>
+            <button
+              type="button"
+              className="vf-btn"
+              onClick={() => gffInputRef.current?.click()}
+            >
+              + Add .gff3 Gene Track
+            </button>
+          </div>
+
+          {/* Direct Remote URL (Hugging Face / R2 / S3) */}
+          <form
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'center',
+              gap: 8,
+              maxWidth: 820,
+              margin: '0 auto 10px',
+            }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (remoteUrlInput.trim()) void handleOpenRemoteUrl(remoteUrlInput);
+            }}
+          >
+            <input
+              className="vf-input"
+              style={{ flex: '1 1 360px' }}
+              aria-label="Remote VCF URL"
+              value={remoteUrlInput}
+              onChange={(e) => setRemoteUrlInput(e.target.value)}
+              placeholder="https://huggingface.co/datasets/<org>/<repo>/resolve/main/file.vcf.gz (or hf:org/repo/file.vcf.gz)"
+            />
+            <button
+              type="submit"
+              className="vf-btn"
+              disabled={loading || !remoteUrlInput.trim()}
+            >
+              Open URL
+            </button>
+          </form>
+          <details style={{ maxWidth: 820, margin: '0 auto 12px', textAlign: 'left', fontSize: 12.5 }}>
+            <summary style={{ cursor: 'pointer', color: 'var(--muted)', fontWeight: 600 }}>
+              Advanced remote options (explicit <code>.tbi</code> URL for presigned S3, or private HF token)
+            </summary>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+              <input
+                className="vf-input"
+                style={{ flex: '1 1 300px' }}
+                aria-label="Optional explicit .tbi URL"
+                value={remoteTbiInput}
+                onChange={(e) => setRemoteTbiInput(e.target.value)}
+                placeholder="Optional explicit .tbi URL (default: <vcf-url>.tbi)"
+              />
+              <input
+                className="vf-input"
+                type="password"
+                style={{ flex: '1 1 220px' }}
+                aria-label="Private Hugging Face read-only token"
+                value={hfTokenInput}
+                onChange={(e) => {
+                  setHfTokenInput(e.target.value);
+                  try {
+                    if (e.target.value.trim()) {
+                      sessionStorage.setItem(HF_TOKEN_STORAGE_KEY, e.target.value.trim());
+                    } else {
+                      sessionStorage.removeItem(HF_TOKEN_STORAGE_KEY);
+                    }
+                  } catch {
+                    // ignore
+                  }
+                }}
+                placeholder="Private HF read-only token (sessionStorage only)"
+              />
+            </div>
+          </details>
+
+          <div className="vf-demo-row">
+            <span className="vf-demo-label">Try a standard .vcf.gz + .tbi sample:</span>
+            {SHOWCASE_SAMPLES.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className={`vf-pill${activeSampleId === s.id ? ' active' : ''}`}
+                onClick={() => void handleLoadShowcase(s)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {warnMsg && <div className="vf-banner vf-banner-warn">{warnMsg}</div>}
       {errorMsg && (
@@ -1194,10 +1376,10 @@ export function App() {
             type="button"
             className="vf-btn vf-btn-primary"
             disabled={filteredVariants.length === 0}
-            title="Open Illustrator/Inkscape-clean Publication SVG panel (89mm / 136mm / 180mm, lollipop/density, compressed introns, live preview)"
+            title="Open Illustrator/Inkscape-clean Publication Figure Studio (89mm / 136mm / 180mm, 300-DPI PNG, caption)"
             onClick={() => setShowSvgModal(true)}
           >
-            Download Publication SVG
+            Download Publication SVG{pinnedIds.length > 0 ? ` · ${pinnedIds.length} pinned` : ''}
           </button>
         </div>
 
@@ -1213,6 +1395,44 @@ export function App() {
         </div>
       </section>
 
+      {/* gnomAD-Parity Gene Summary KPI Strip */}
+      {variants.length > 0 && (
+        <section className="vf-kpi-strip" aria-label="Gene variant summary">
+          <div className="vf-kpi">
+            <div className="vf-kpi-label">Variants</div>
+            <div className="vf-kpi-val">{kpiStats.total.toLocaleString()}</div>
+          </div>
+          <div className="vf-kpi">
+            <div className="vf-kpi-label">Pathogenic / pLoF</div>
+            <div className="vf-kpi-val" style={{ color: '#D55E00' }}>
+              {kpiStats.highImpact.toLocaleString()}
+            </div>
+          </div>
+          <div className="vf-kpi">
+            <div className="vf-kpi-label">Missense</div>
+            <div className="vf-kpi-val" style={{ color: '#0072B2' }}>
+              {kpiStats.missense.toLocaleString()}
+            </div>
+          </div>
+          <div className="vf-kpi">
+            <div className="vf-kpi-label">Synonymous</div>
+            <div className="vf-kpi-val" style={{ color: '#009E73' }}>
+              {kpiStats.synonymous.toLocaleString()}
+            </div>
+          </div>
+          <div className="vf-kpi">
+            <div className="vf-kpi-label">Singletons (AC≤1)</div>
+            <div className="vf-kpi-val">{kpiStats.singletons.toLocaleString()}</div>
+          </div>
+          {kpiStats.hasHomField && (
+            <div className="vf-kpi">
+              <div className="vf-kpi-label">Homozygotes</div>
+              <div className="vf-kpi-val">{kpiStats.homozygotes.toLocaleString()}</div>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Interactive Genomic Tracks */}
       <section className="vf-card">
         <div className="vf-section-head">
@@ -1221,35 +1441,186 @@ export function App() {
               ? `${activeGene.symbol} (${activeGene.transcript}) · Exon & Variant Track`
               : `Variant Track · ${contig}:${regionStart.toLocaleString()}–${regionEnd.toLocaleString()}`}
           </h3>
-          <span className="vf-meta">
-            Drag on lollipop track to zoom · Click any variant to inspect
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div className="vf-seg" role="group" aria-label="Track view mode">
+              <button
+                type="button"
+                className={trackViewMode === 'density' ? 'active' : undefined}
+                onClick={() => setTrackViewMode('density')}
+              >
+                Density
+              </button>
+              <button
+                type="button"
+                className={trackViewMode === 'lollipop' ? 'active' : undefined}
+                onClick={() => setTrackViewMode('lollipop')}
+              >
+                Lollipop
+              </button>
+            </div>
+            <span className="vf-meta">
+              {trackViewMode === 'lollipop'
+                ? 'Drag to zoom · Click any dot to inspect'
+                : 'Compressed-intron overview · Switch to Lollipop to drag-zoom'}
+            </span>
+          </div>
         </div>
 
-        {activeGene && (
-          <div className="vf-track-wrap" style={{ marginBottom: 8 }}>
-            <GeneExonTrack
-              gene={activeGene}
-              regionStart={regionStart}
-              regionEnd={regionEnd}
-              height={74}
-              onSelectExon={(s, e) => void handleBrushRange(Math.max(1, s - 200), e + 200)}
-            />
-          </div>
+        {trackViewMode === 'density' && densityPreviewSvg ? (
+          <div
+            className="vf-track-wrap"
+            style={{ display: 'flex', justifyContent: 'center' }}
+            dangerouslySetInnerHTML={{ __html: densityPreviewSvg }}
+          />
+        ) : (
+          <>
+            {activeGene && (
+              <div className="vf-track-wrap" style={{ marginBottom: 8 }}>
+                <GeneExonTrack
+                  gene={activeGene}
+                  regionStart={regionStart}
+                  regionEnd={regionEnd}
+                  height={74}
+                  onSelectExon={(s, e) => void handleBrushRange(Math.max(1, s - 200), e + 200)}
+                />
+              </div>
+            )}
+
+            <div className="vf-track-wrap">
+              <VariantLollipopTrack
+                variants={filteredVariants}
+                regionStart={regionStart}
+                regionEnd={regionEnd}
+                selectedPos={selectedVariant?.pos ?? null}
+                height={220}
+                palette="okabe-ito"
+                onSelectVariant={(v) => setSelectedVariant(v)}
+                onBrushRange={(s, e) => void handleBrushRange(s, e)}
+              />
+            </div>
+          </>
         )}
 
-        <div className="vf-track-wrap">
-          <VariantLollipopTrack
-            variants={filteredVariants}
-            regionStart={regionStart}
-            regionEnd={regionEnd}
-            selectedPos={selectedVariant?.pos ?? null}
-            height={220}
-            palette="okabe-ito"
-            onSelectVariant={(v) => setSelectedVariant(v)}
-            onBrushRange={(s, e) => void handleBrushRange(s, e)}
-          />
-        </div>
+        {/* Selected Variant Inspector Card (gnomAD Parity + Pin for Figure + External Links) */}
+        {selectedVariant && (() => {
+          const v = selectedVariant;
+          const bareChr = v.contig.replace(/^chr/i, '');
+          const pinKey = getVariantPinKey(v);
+          const isPinned = pinnedIds.includes(pinKey);
+          const gnomadDataset = assembly === 'GRCh37' ? 'gnomad_r2_1' : 'gnomad_r4';
+          const gnomadUrl = `https://gnomad.broadinstitute.org/variant/${bareChr}-${v.pos}-${v.ref}-${v.alt}?dataset=${gnomadDataset}`;
+          const clinvarUrl =
+            v.id && /^\d+$/.test(v.id)
+              ? `https://www.ncbi.nlm.nih.gov/clinvar/variation/${v.id}/`
+              : `https://www.ncbi.nlm.nih.gov/clinvar/?term=${bareChr}[chr]+AND+${v.pos}[${assembly === 'GRCh37' ? 'chrpos37' : 'chrpos38'}]`;
+          const ucscDb = assembly === 'GRCh37' ? 'hg19' : assembly === 'mm39' ? 'mm39' : 'hg38';
+          const ucscUrl = `https://genome.ucsc.edu/cgi-bin/hgTracks?db=${ucscDb}&position=chr${bareChr}:${Math.max(1, v.pos - 25)}-${v.pos + 25}`;
+          const catColor = getCategoryColor(v.category, 'okabe-ito');
+
+          return (
+            <div className="vf-inspector" aria-label="Selected variant inspector">
+              <div className="vf-inspector-main">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                  <strong className="mono" style={{ fontSize: 13.5 }}>
+                    {v.contig}:{v.pos.toLocaleString()} {v.ref.length > 12 ? `${v.ref.slice(0, 10)}…` : v.ref}&gt;
+                    {v.alt.length > 12 ? `${v.alt.slice(0, 10)}…` : v.alt}
+                  </strong>
+                  {v.hgvsp && (
+                    <span className="mono" style={{ fontWeight: 700, color: '#0f766e', fontSize: 13 }}>
+                      {v.hgvsp}
+                    </span>
+                  )}
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '1px 8px',
+                      borderRadius: 999,
+                      background: '#ffffff',
+                      border: `1px solid ${catColor}`,
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      color: '#0f172a',
+                    }}
+                  >
+                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: catColor }} />
+                    {CATEGORY_META[v.category].label}
+                  </span>
+                  <button
+                    type="button"
+                    className={`vf-pin-btn${isPinned ? ' pinned' : ''}`}
+                    onClick={() => togglePinVariant(v)}
+                  >
+                    {isPinned ? '★ Pinned for Figure' : '☆ Pin for Figure'}
+                  </button>
+                </div>
+
+                <div className="vf-meta" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 6 }}>
+                  {v.id && (
+                    <span>
+                      <strong>ID:</strong> <span className="mono">{v.id}</span>
+                    </span>
+                  )}
+                  <span>
+                    <strong>AF:</strong>{' '}
+                    <span className="mono">
+                      {v.af === 0 ? '0' : v.af < 0.001 ? v.af.toExponential(2) : v.af.toFixed(4)}
+                    </span>
+                  </span>
+                  {v.ac !== undefined && v.an !== undefined && (
+                    <span>
+                      <strong>AC / AN:</strong>{' '}
+                      <span className="mono">
+                        {v.ac.toLocaleString()} / {v.an.toLocaleString()}
+                      </span>
+                    </span>
+                  )}
+                  {v.nhomalt !== undefined && (
+                    <span>
+                      <strong>Hom:</strong> <span className="mono">{v.nhomalt.toLocaleString()}</span>
+                    </span>
+                  )}
+                  {v.clnsig && (
+                    <span>
+                      <strong>ClinSig:</strong> {v.clnsig.replace(/_/g, ' ')}
+                    </span>
+                  )}
+                  {v.clndn && (
+                    <span>
+                      <strong>Condition:</strong> {v.clndn.replace(/_/g, ' ').slice(0, 72)}
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {assembly !== 'mm39' && assembly !== 'custom' && (
+                    <>
+                      <a className="vf-pill" style={{ textDecoration: 'none' }} href={gnomadUrl} target="_blank" rel="noreferrer">
+                        gnomAD ↗
+                      </a>
+                      <a className="vf-pill" style={{ textDecoration: 'none' }} href={clinvarUrl} target="_blank" rel="noreferrer">
+                        ClinVar ↗
+                      </a>
+                    </>
+                  )}
+                  <a className="vf-pill" style={{ textDecoration: 'none' }} href={ucscUrl} target="_blank" rel="noreferrer">
+                    UCSC Browser ↗
+                  </a>
+                </div>
+              </div>
+
+              {v.ancestryAf && (
+                <div className="vf-inspector-ancestry">
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: '#334155', marginBottom: 4 }}>
+                    Population Ancestry AF (gnomAD parity)
+                  </div>
+                  <AncestryComparisonChart variant={v} />
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Facets: AF Spectrum & Consequence Distribution */}
@@ -1323,7 +1694,7 @@ export function App() {
               style={{ width: 210 }}
               value={tableSearch}
               onChange={(e) => setTableSearch(e.target.value)}
-              placeholder="Filter pos, rsID, VEP, ClinSig…"
+              placeholder="Filter pos, rsID, HGVS, ClinSig…"
             />
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13 }}>
               <input
@@ -1372,12 +1743,16 @@ export function App() {
           <table className="vf-table">
             <thead>
               <tr>
+                <th style={{ width: 34 }} title="Pin variant for Publication SVG">
+                  ★
+                </th>
                 <th onClick={() => toggleSort('pos')}>
                   Position {sortKey === 'pos' ? (sortAsc ? '▲' : '▼') : ''}
                 </th>
                 <th>ID</th>
                 <th>Ref &gt; Alt</th>
-                <th>Filter</th>
+                <th>HGVS</th>
+                <th>AC / AN</th>
                 <th onClick={() => toggleSort('af')}>
                   AF {sortKey === 'af' ? (sortAsc ? '▲' : '▼') : ''}
                 </th>
@@ -1390,12 +1765,28 @@ export function App() {
             <tbody>
               {filteredVariants.slice(0, 500).map((v) => {
                 const isSel = selectedVariant?.pos === v.pos && selectedVariant?.alt === v.alt;
+                const isPinned = pinnedIds.includes(getVariantPinKey(v));
+                const okabeCol = getCategoryColor(v.category, 'okabe-ito');
                 return (
                   <tr
                     key={`${v.index}-${v.pos}-${v.alt}`}
                     className={isSel ? 'selected' : undefined}
                     onClick={() => setSelectedVariant(v)}
                   >
+                    <td>
+                      <button
+                        type="button"
+                        className={`vf-pin-btn${isPinned ? ' pinned' : ''}`}
+                        aria-label={isPinned ? `Unpin ${v.pos}` : `Pin ${v.pos}`}
+                        title={isPinned ? 'Unpin from Publication SVG' : 'Pin for Publication SVG'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          togglePinVariant(v);
+                        }}
+                      >
+                        {isPinned ? '★' : '☆'}
+                      </button>
+                    </td>
                     <td className="mono">
                       {v.contig}:{v.pos.toLocaleString()}
                     </td>
@@ -1404,15 +1795,19 @@ export function App() {
                       {v.ref.length > 10 ? `${v.ref.slice(0, 8)}…` : v.ref}&gt;
                       {v.alt.length > 10 ? `${v.alt.slice(0, 8)}…` : v.alt}
                     </td>
-                    <td>{v.filter}</td>
+                    <td className="mono" style={{ color: '#0f766e', fontWeight: v.hgvsp ? 600 : 400 }}>
+                      {v.hgvsp || '—'}
+                    </td>
+                    <td className="mono">
+                      {v.ac !== undefined && v.an !== undefined
+                        ? `${v.ac.toLocaleString()} / ${v.an.toLocaleString()}`
+                        : '—'}
+                    </td>
                     <td className="mono">
                       {v.af === 0 ? '0' : v.af < 0.001 ? v.af.toExponential(2) : v.af.toFixed(4)}
                     </td>
                     <td>
-                      <span
-                        className="vf-cat-dot"
-                        style={{ background: CATEGORY_META[v.category].color }}
-                      />
+                      <span className="vf-cat-dot" style={{ background: okabeCol }} />
                       {CATEGORY_META[v.category].label}
                     </td>
                     <td>{v.clnsig || v.vepSummary || v.consequence || '—'}</td>
@@ -1441,9 +1836,8 @@ export function App() {
               assembly={assembly}
               variants={filteredVariants}
               gene={activeGene}
-              defaultTitle={sourceName ? `Local: ${sourceName}` : undefined}
               defaultPassOnly={passOnly}
-              defaultSelectedPos={selectedVariant?.pos ?? null}
+              pinnedHighlightIds={pinnedIds}
               sourceLabel={sourceName || 'local.vcf.gz'}
               onClose={() => setShowSvgModal(false)}
             />

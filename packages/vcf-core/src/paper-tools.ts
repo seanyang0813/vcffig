@@ -59,8 +59,9 @@ export interface OzlViewsConfig {
 export function computeNmdEscapeIntervals(gene: GeneModel): Array<[number, number]> {
   const n = gene.exons.length;
   if (n === 0) return [];
+  const asc = [...gene.exons].sort((a, b) => a[0] - b[0]);
   const out: Array<[number, number]> = [];
-  const last = gene.exons[n - 1];
+  const last = gene.strand === 1 ? asc[n - 1] : asc[0];
   // Restrict to coding region if cdsStart/cdsEnd known
   const clipToCds = (s: number, e: number): [number, number] | null => {
     const cs = gene.cdsStart !== undefined ? Math.max(s, gene.cdsStart) : s;
@@ -71,7 +72,7 @@ export function computeNmdEscapeIntervals(gene: GeneModel): Array<[number, numbe
   out.push(lastClip);
 
   if (n >= 2) {
-    const penult = gene.exons[n - 2];
+    const penult = gene.strand === 1 ? asc[n - 2] : asc[1];
     if (gene.strand === 1) {
       // Plus strand: 55 bp upstream of penultimate exon's 3' (right) boundary
       const s = Math.max(penult[0], penult[1] - 54);

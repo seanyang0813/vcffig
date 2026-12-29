@@ -71,10 +71,10 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
   // Subtle horizontal gridlines for -log10(AF): 0 (AF=1), 2 (1%), 4 (0.01%), 6 (1e-6 / singleton)
   const yMax = 6;
   const yTicks = [
-    { val: 0, label: '100%' },
-    { val: 2, label: '1%' },
-    { val: 4, label: '0.01%' },
-    { val: 6, label: '≤1e-6' },
+    { val: 0, label: '1' },
+    { val: 2, label: '10⁻²' },
+    { val: 4, label: '10⁻⁴' },
+    { val: 6, label: '≤10⁻⁶' },
   ];
   for (const t of yTicks) {
     const y = padT + plotH - (t.val / yMax) * plotH;
@@ -123,7 +123,7 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
     'font-size': 10,
     'font-weight': 600,
   });
-  yCap.textContent = 'Rarity (-log10 AF)';
+  yCap.textContent = 'Allele frequency';
   svg.appendChild(yCap);
 
   // Downsample gently if > 2,200 variants while ALWAYS preserving high-impact (plof/pathogenic/missense) & selected
@@ -164,7 +164,7 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
   });
   svg.appendChild(brushRect);
 
-  // Draw stems + circles (background low-impact first, high-impact on top)
+  // Draw stems + circles (background low-impact first, high-impact & selected on top)
   const ordered = [...plotted].sort((a, b) => CATEGORY_META[b.category].order - CATEGORY_META[a.category].order);
   const gDots = el('g');
 
@@ -184,9 +184,9 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
           x2: x,
           y1: padT + plotH,
           y2: y,
-          stroke: isSel ? '#0f172a' : col,
-          'stroke-opacity': isSel ? 0.9 : 0.35,
-          'stroke-width': isSel ? 1.8 : 1,
+          stroke: isSel ? '#0f172a' : '#94a3b8',
+          'stroke-opacity': isSel ? 0.95 : 0.6,
+          'stroke-width': isSel ? 1.8 : 0.75,
         })
       );
     }
@@ -207,13 +207,14 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
       const rect = container.getBoundingClientRect();
       const mx = (ev as MouseEvent).clientX - rect.left;
       const my = (ev as MouseEvent).clientY - rect.top;
+      const hgvsLine = v.hgvsp ? ` · <strong style="color:#93c5fd">${v.hgvsp}</strong>` : '';
       const extra = v.clnsig
         ? `<br/><span style="color:#fca5a5">${v.clnsig}</span>${v.geneInfo ? ` · ${v.geneInfo}` : ''}`
         : v.vepSummary
         ? `<br/><span style="color:#fde68a">${v.vepSummary}</span>`
         : '';
       tooltip.innerHTML =
-        `<strong>${v.contig}:${v.pos.toLocaleString()}</strong> ${v.ref}>${v.alt}<br/>` +
+        `<strong>${v.contig}:${v.pos.toLocaleString()}</strong> ${v.ref}>${v.alt}${hgvsLine}<br/>` +
         `AF: <strong>${fmtAfShort(v.af)}</strong>${v.ac !== undefined ? ` · AC=${v.ac}` : ''}${v.nhomalt !== undefined ? ` · Hom=${v.nhomalt}` : ''}` +
         extra;
       tooltip.style.display = 'block';

@@ -170,13 +170,15 @@ function cleanHgvsField(raw) {
   return s.trim() || undefined;
 }
 
-function extractVepFields(raw) {
+function extractVepFields(info) {
+  const isVep = Boolean(info.vep || info.CSQ);
+  const raw = info.vep ?? info.CSQ ?? info.ANN;
   if (!raw) return {};
   const first = raw.split(',')[0];
   const parts = first.split('|');
   if (parts.length >= 4) {
-    const hgvsc = cleanHgvsField(parts[10]);
-    const hgvsp = cleanHgvsField(parts[11]);
+    const hgvsc = cleanHgvsField(isVep ? parts[10] : parts[9]);
+    const hgvsp = cleanHgvsField(isVep ? parts[11] : parts[10]);
     return {
       vepSummary: `${parts[1] || ''}|${parts[2] || ''}|${parts[3] || ''}${hgvsc ? `|${hgvsc}` : ''}${hgvsp ? `|${hgvsp}` : ''}`,
       hgvsp,
@@ -197,7 +199,7 @@ function parseVcfLineToCoreVariant(line) {
   if (af === undefined && ac !== undefined && an !== undefined && an > 0) {
     af = ac / an;
   }
-  const { vepSummary, hgvsp } = extractVepFields(info.vep ?? info.CSQ ?? info.ANN);
+  const { vepSummary, hgvsp } = extractVepFields(info);
   return {
     contig: cols[0],
     pos,

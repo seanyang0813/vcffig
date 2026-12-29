@@ -445,6 +445,144 @@ code, pre, .mono {
   font-weight: 700;
 }
 
+.vf-source-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.vf-drop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 118, 110, 0.14);
+  backdrop-filter: blur(2px);
+  border: 3px dashed var(--accent);
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.vf-drop-overlay-card {
+  background: #ffffff;
+  padding: 20px 28px;
+  border-radius: 14px;
+  box-shadow: 0 18px 42px rgba(15, 23, 42, 0.18);
+  text-align: center;
+  font-weight: 700;
+  color: var(--accent-hover);
+  font-size: 16px;
+}
+
+.vf-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.vf-kpi {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 11px;
+}
+
+.vf-kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.vf-kpi-val {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--text);
+  margin-top: 2px;
+}
+
+.vf-inspector {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vf-inspector-main {
+  flex: 1 1 320px;
+  min-width: 240px;
+}
+
+.vf-inspector-ancestry {
+  flex: 1 1 280px;
+  min-width: 240px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+
+.vf-pin-btn {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #64748b;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.vf-pin-btn:hover {
+  border-color: #f59e0b;
+  color: #b45309;
+}
+
+.vf-pin-btn.pinned {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+.vf-seg {
+  display: inline-flex;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  overflow: hidden;
+  background: #f8fafc;
+}
+
+.vf-seg button {
+  border: none;
+  background: transparent;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+}
+
+.vf-seg button.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
 @media (max-width: 640px) {
   .vf-shell {
     padding: 10px 12px 36px;
