@@ -102,9 +102,13 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
   const [copiedCaption, setCopiedCaption] = useState<boolean>(false);
   const [pngBusy, setPngBusy] = useState<boolean>(false);
 
-  const coreVariants: CoreVariant[] = useMemo(
-    () =>
-      variants.map((v) => ({
+  // Single-pass mapping + pre-classification (avoids repeated string scans inside svg-core while staying 100% byte-identical)
+  const { coreVariants, categoryCounts } = useMemo(() => {
+    const counts = new Map<VariantConsequenceCategory, number>();
+    const list: CoreVariant[] = new Array(variants.length);
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      const base: CoreVariant = {
         contig: v.contig,
         pos: v.pos,
         id: v.id,
@@ -118,19 +122,14 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
         vepSummary: v.vepSummary,
         hgvsp: v.hgvsp,
         consequence: v.consequence,
-      })),
-    [variants]
-  );
-
-  // Live category tallies for clickable consequence pills
-  const categoryCounts = useMemo(() => {
-    const counts = new Map<VariantConsequenceCategory, number>();
-    for (const v of coreVariants) {
-      const c = classifyCoreVariant(v);
-      counts.set(c, (counts.get(c) ?? 0) + 1);
+      };
+      const cat = classifyCoreVariant(base);
+      base.category = cat;
+      list[i] = base;
+      counts.set(cat, (counts.get(cat) ?? 0) + 1);
     }
-    return counts;
-  }, [coreVariants]);
+    return { coreVariants: list, categoryCounts: counts };
+  }, [variants]);
 
   const presentCategories = useMemo(
     () => ALL_CATEGORIES.filter((c) => (categoryCounts.get(c) ?? 0) > 0),

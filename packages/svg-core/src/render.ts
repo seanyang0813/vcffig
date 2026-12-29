@@ -387,12 +387,26 @@ export function renderFigureSvg(
     return true;
   });
 
-  // Deterministic sort by genomic position, then ref/alt (ASCII compare is 20x faster than localeCompare)
-  const plotted = [...filtered].sort(
-    (a, b) =>
-      a.pos - b.pos ||
-      (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : a.alt < b.alt ? -1 : a.alt > b.alt ? 1 : 0)
-  );
+  // Deterministic sort by genomic position, then ref/alt (skip O(N log N) sort when already ordered)
+  let isAlreadySorted = true;
+  for (let i = 1; i < filtered.length; i++) {
+    const a = filtered[i - 1];
+    const b = filtered[i];
+    if (
+      a.pos > b.pos ||
+      (a.pos === b.pos && (a.ref > b.ref || (a.ref === b.ref && a.alt > b.alt)))
+    ) {
+      isAlreadySorted = false;
+      break;
+    }
+  }
+  const plotted = isAlreadySorted
+    ? filtered
+    : [...filtered].sort(
+        (a, b) =>
+          a.pos - b.pos ||
+          (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : a.alt < b.alt ? -1 : a.alt > b.alt ? 1 : 0)
+      );
 
   // Classify every plotted variant ONCE (reused across legend, density, and lollipop)
   const plottedCats: VariantConsequenceCategory[] = new Array(plotted.length);
@@ -940,27 +954,21 @@ export function renderFigureSvg(
     );
   }
 
-  // Assemble flat, Illustrator/Inkscape-clean SVG (ZERO <clipPath>)
-  const svgParts: string[] = [
-    `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${widthMm}mm" height="${heightMm}mm" viewBox="0 0 ${r2(widthPt)} ${r2(totalPt)}" font-family="Arial, Helvetica, sans-serif">`,
-    `  <g id="layer-axes">`,
-    ...axesLines.map((l) => `    ${l}`),
-    `  </g>`,
-    `  <g id="layer-exons">`,
-    ...exonLines.map((l) => `    ${l}`),
-    `  </g>`,
-    `  <g id="layer-variants">`,
-    ...variantLines.map((l) => `    ${l}`),
-    `  </g>`,
-    `  <g id="layer-labels">`,
-    ...labelLines.map((l) => `    ${l}`),
-    `  </g>`,
-    `  <g id="layer-legend">`,
-    ...legendLines.map((l) => `    ${l}`),
-    `  </g>`,
-    `</svg>`,
-  ];
+  // Assemble flat, Illustrator/Inkscape-clean SVG (ZERO <clipPath>) without intermediate array copies
+  const block = (id: string, lines: string[]): string =>
+    lines.length > 0
+      ? `  <g id="${id}">\n    ${lines.join('\n    ')}\n  </g>`
+      : `  <g id="${id}">\n  </g>`;
+
+  const svg =
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${widthMm}mm" height="${heightMm}mm" viewBox="0 0 ${r2(widthPt)} ${r2(totalPt)}" font-family="Arial, Helvetica, sans-serif">\n` +
+    `${block('layer-axes', axesLines)}\n` +
+    `${block('layer-exons', exonLines)}\n` +
+    `${block('layer-variants', variantLines)}\n` +
+    `${block('layer-labels', labelLines)}\n` +
+    `${block('layer-legend', legendLines)}\n` +
+    `</svg>\n`;
 
   const report: RenderReport = {
     variantsInWindow: inWindow.length,
@@ -972,7 +980,7 @@ export function renderFigureSvg(
   };
 
   return {
-    svg: svgParts.join('\n') + '\n',
+    svg,
     report,
     resolvedRegion: region,
     resolvedGene: gene,

@@ -24,10 +24,25 @@ export function VariantLollipopTrack(props: {
   onBrushRange?: (start: number, end: number) => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const onSelectRef = useRef(props.onSelectVariant);
+  const onBrushRef = useRef(props.onBrushRange);
+  onSelectRef.current = props.onSelectVariant;
+  onBrushRef.current = props.onBrushRange;
+  const hasBrush = Boolean(props.onBrushRange);
+
   useEffect(() => {
     if (!ref.current) return;
-    renderVariantLollipop(ref.current, props);
-  }, [props.variants, props.regionStart, props.regionEnd, props.selectedPos, props.height, props.palette, props.onSelectVariant, props.onBrushRange]);
+    renderVariantLollipop(ref.current, {
+      variants: props.variants,
+      regionStart: props.regionStart,
+      regionEnd: props.regionEnd,
+      selectedPos: props.selectedPos,
+      height: props.height,
+      palette: props.palette,
+      onSelectVariant: (v) => onSelectRef.current?.(v),
+      onBrushRange: hasBrush ? (s, e) => onBrushRef.current?.(s, e) : undefined,
+    });
+  }, [props.variants, props.regionStart, props.regionEnd, props.selectedPos, props.height, props.palette, hasBrush]);
   return <div ref={ref} style={{ width: '100%' }} />;
 }
 
@@ -39,10 +54,20 @@ export function GeneExonTrack(props: {
   onSelectExon?: (start: number, end: number, exonNumber: number) => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const onSelectExonRef = useRef(props.onSelectExon);
+  onSelectExonRef.current = props.onSelectExon;
+  const hasSelectExon = Boolean(props.onSelectExon);
+
   useEffect(() => {
     if (!ref.current) return;
-    renderExonTrack(ref.current, props);
-  }, [props.gene, props.regionStart, props.regionEnd, props.height, props.onSelectExon]);
+    renderExonTrack(ref.current, {
+      gene: props.gene,
+      regionStart: props.regionStart,
+      regionEnd: props.regionEnd,
+      height: props.height,
+      onSelectExon: hasSelectExon ? (s, e, n) => onSelectExonRef.current?.(s, e, n) : undefined,
+    });
+  }, [props.gene, props.regionStart, props.regionEnd, props.height, hasSelectExon]);
   return <div ref={ref} style={{ width: '100%' }} />;
 }
 
@@ -82,10 +107,16 @@ export function AlleleFrequencySpectrum(props: {
   onSelectBucket?: (bucket: AfBucketId) => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const onSelectRef = useRef(props.onSelectBucket);
+  onSelectRef.current = props.onSelectBucket;
   useEffect(() => {
     if (!ref.current) return;
-    renderAfSpectrum(ref.current, props);
-  }, [props.variants, props.activeBucket, props.onSelectBucket]);
+    renderAfSpectrum(ref.current, {
+      variants: props.variants,
+      activeBucket: props.activeBucket,
+      onSelectBucket: (b) => onSelectRef.current?.(b),
+    });
+  }, [props.variants, props.activeBucket]);
   return <div ref={ref} style={{ width: '100%' }} />;
 }
 
@@ -96,10 +127,17 @@ export function ConsequenceBreakdownBar(props: {
   onSelectCategory?: (cat: ImpactCategory | 'all') => void;
 }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const onSelectRef = useRef(props.onSelectCategory);
+  onSelectRef.current = props.onSelectCategory;
   useEffect(() => {
     if (!ref.current) return;
-    renderConsequenceBar(ref.current, props);
-  }, [props.variants, props.activeCategory, props.palette, props.onSelectCategory]);
+    renderConsequenceBar(ref.current, {
+      variants: props.variants,
+      activeCategory: props.activeCategory,
+      palette: props.palette,
+      onSelectCategory: (c) => onSelectRef.current?.(c),
+    });
+  }, [props.variants, props.activeCategory, props.palette]);
   return <div ref={ref} style={{ width: '100%' }} />;
 }
 

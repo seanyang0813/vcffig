@@ -566,7 +566,7 @@ export function exportGenotypeSvg(opts: {
  */
 export function parseGff3GeneModels(
   gff3Text: string,
-  options?: { contig?: string; assembly?: 'GRCh37' | 'GRCh38' }
+  options?: { contig?: string; assembly?: string }
 ): GeneModel[] {
   const normContig = (c: string) => c.replace(/^chr/i, '').toLowerCase();
   const targetContig = options?.contig ? normContig(options.contig) : null;
@@ -643,7 +643,7 @@ export function parseGff3GeneModels(
     models.push({
       symbol,
       transcript: txId,
-      assembly: options?.assembly ?? 'GRCh38',
+      assembly: options?.assembly ?? 'custom',
       contig: meta.contig,
       strand: meta.strand,
       cdsStart,

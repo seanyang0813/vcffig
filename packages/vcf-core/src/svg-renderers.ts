@@ -183,6 +183,9 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
   // Draw stems + circles (background low-impact first, high-impact & selected on top)
   const ordered = [...plotted].sort((a, b) => CATEGORY_META[b.category].order - CATEGORY_META[a.category].order);
   const gDots = el('g');
+  const stemPathParts: string[] = [];
+  const baseYStr = (padT + plotH).toFixed(1);
+  const selStemLines: SVGElement[] = [];
 
   for (let i = 0; i < ordered.length; i++) {
     const v = ordered[i];
@@ -194,18 +197,20 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
     const isSel = selectedPos !== undefined && selectedPos !== null && v.pos === selectedPos;
 
     const col = getCategoryColor(v.category, palette);
-    if (isHigh || isSel) {
-      gDots.appendChild(
+    if (isSel) {
+      selStemLines.push(
         el('line', {
           x1: x,
           x2: x,
           y1: padT + plotH,
           y2: y,
-          stroke: isSel ? '#0f172a' : '#94a3b8',
-          'stroke-opacity': isSel ? 0.95 : 0.6,
-          'stroke-width': isSel ? 1.8 : 0.75,
+          stroke: '#0f172a',
+          'stroke-opacity': 0.95,
+          'stroke-width': 1.8,
         })
       );
+    } else if (isHigh) {
+      stemPathParts.push(`M${x.toFixed(1)},${baseYStr}V${y.toFixed(1)}`);
     }
 
     const r = isSel ? 6 : isHigh ? 4.2 : v.category === 'missense' ? 3.2 : 2.3;
@@ -221,6 +226,22 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
       'data-vidx': i,
     });
     gDots.appendChild(c);
+  }
+
+  if (stemPathParts.length > 0) {
+    gDots.insertBefore(
+      el('path', {
+        d: stemPathParts.join(''),
+        fill: 'none',
+        stroke: '#94a3b8',
+        'stroke-opacity': 0.6,
+        'stroke-width': 0.75,
+      }),
+      gDots.firstChild
+    );
+  }
+  for (const l of selStemLines) {
+    gDots.insertBefore(l, gDots.firstChild);
   }
 
   // Event delegation: 3 listeners total on gDots instead of 3 * N closures

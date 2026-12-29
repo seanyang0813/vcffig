@@ -375,6 +375,10 @@ export function App() {
   const [sourcePanelExpanded, setSourcePanelExpanded] = useState<boolean>(false);
   const [pinnedIds, setPinnedIds] = useState<string[]>([]);
   const [trackViewMode, setTrackViewMode] = useState<'lollipop' | 'density'>('lollipop');
+  const [hasOpenedLollipop, setHasOpenedLollipop] = useState<boolean>(false);
+  useEffect(() => {
+    if (trackViewMode === 'lollipop') setHasOpenedLollipop(true);
+  }, [trackViewMode]);
 
   const getVariantPinKey = useCallback((v: VisualVariant) => v.id || String(v.pos), []);
   const togglePinVariant = useCallback(
@@ -491,6 +495,11 @@ export function App() {
       setClinvarOverlayInfo(null);
       setClinvarOnlyFilter(false);
       setClinvarOverlayErr(null);
+      setCategoryFilter('all');
+      setAfBucket('all');
+      setPassOnly(false);
+      setTableSearch('');
+      setPinnedIds([]);
       try {
         const [vcfRes, tbiRes, gff3Res] = await Promise.all([
           fetch(sample.vcfUrl),
@@ -516,12 +525,13 @@ export function App() {
         setGeneQuery(sample.gene);
         let resolvedGene: GeneModel | undefined;
         if (gff3Text) {
-          const parsedGenes = parseGff3GeneModels(gff3Text);
+          const parsedGenes = parseGff3GeneModels(gff3Text, { assembly: sample.assembly });
           setCustomGenes(parsedGenes);
           resolvedGene =
             parsedGenes.find((g) => g.symbol.toUpperCase() === sample.gene.toUpperCase()) ??
             parsedGenes[0];
         } else {
+          setCustomGenes([]);
           const found = lookupCanonicalGene(sample.gene, sample.assembly);
           resolvedGene = found ? toWidgetGeneModel(found) : undefined;
         }
@@ -561,6 +571,12 @@ export function App() {
       setClinvarOverlayInfo(null);
       setClinvarOnlyFilter(false);
       setClinvarOverlayErr(null);
+      setCategoryFilter('all');
+      setAfBucket('all');
+      setPassOnly(false);
+      setTableSearch('');
+      setPinnedIds([]);
+      setCustomGenes([]);
 
       const token = (opts.bearerToken ?? hfTokenInput).trim();
       if (token) {
@@ -758,12 +774,13 @@ export function App() {
 
       // Handle optional .gff3 files
       const gffFile = files.find((f) => /\.(gff3?|gff\.txt)$/i.test(f.name));
+      let newlyParsedGenes: GeneModel[] = [];
       if (gffFile) {
         const text = await gffFile.text();
-        const parsedGenes = parseGff3GeneModels(text);
-        if (parsedGenes.length > 0) {
-          setCustomGenes(parsedGenes);
-          setStatusMsg(`Loaded ${parsedGenes.length.toLocaleString()} custom gene models from ${gffFile.name}`);
+        newlyParsedGenes = parseGff3GeneModels(text, { assembly: 'custom' });
+        if (newlyParsedGenes.length > 0) {
+          setCustomGenes(newlyParsedGenes);
+          setStatusMsg(`Loaded ${newlyParsedGenes.length.toLocaleString()} custom gene models from ${gffFile.name}`);
         } else {
           setWarnMsg(`No gene/exon features found in ${gffFile.name}.`);
         }
@@ -779,6 +796,11 @@ export function App() {
       setClinvarOverlayInfo(null);
       setClinvarOnlyFilter(false);
       setClinvarOverlayErr(null);
+      setCategoryFilter('all');
+      setAfBucket('all');
+      setPassOnly(false);
+      setTableSearch('');
+      setPinnedIds([]);
       setLoading(true);
       try {
         if (tbiFile) {
@@ -787,10 +809,29 @@ export function App() {
           setLocalParsed(null);
           setSourceName(vcfFile.name);
           const detectedAsm: AssemblyId =
-            handle.assembly === 'GRCh37' || handle.assembly === 'GRCh38' ? handle.assembly : assembly;
+            handle.assembly === 'GRCh37' || handle.assembly === 'GRCh38'
+              ? handle.assembly
+              : newlyParsedGenes.length > 0
+              ? 'custom'
+              : assembly;
           setAssembly(detectedAsm);
 
           const firstContig = handle.contigs[0] ?? '17';
+          const matchingCustom = newlyParsedGenes.find(
+            (g) => contigsMatch(g.contig, firstContig) && g.exons.length > 0
+          );
+          if (matchingCustom) {
+            const gStart = Math.min(...matchingCustom.exons.map((e) => e[0]));
+            const gEnd = Math.max(...matchingCustom.exons.map((e) => e[1]));
+            const pad = Math.round((gEnd - gStart) * 0.05);
+            const s = Math.max(1, gStart - pad);
+            const e = gEnd + pad;
+            setGeneQuery(matchingCustom.symbol);
+            setActiveGene(matchingCustom);
+            setInitialBounds({ start: s, end: e });
+            await loadWindowFromTabix(handle, firstContig, s, e);
+            return;
+          }
           const matchingGene = listBuiltinGenes(detectedAsm).find((g) => contigsMatch(g.contig, firstContig));
           if (matchingGene) {
             const pad = Math.round((matchingGene.end - matchingGene.start) * 0.05);
@@ -818,12 +859,28 @@ export function App() {
         setTabixHandle(null);
         setSourceName(vcfFile.name);
         const detectedAsm: AssemblyId =
-          parsed.assembly === 'GRCh37' || parsed.assembly === 'GRCh38' ? parsed.assembly : assembly;
+          parsed.assembly === 'GRCh37' || parsed.assembly === 'GRCh38'
+            ? parsed.assembly
+            : newlyParsedGenes.length > 0
+            ? 'custom'
+            : assembly;
         setAssembly(detectedAsm);
 
-        const overlap = findGeneOverlappingRegion(parsed.contig, parsed.minPos, parsed.maxPos, detectedAsm);
-        setActiveGene(overlap ? toWidgetGeneModel(overlap) : undefined);
-        if (overlap) setGeneQuery(overlap.symbol);
+        const customOverlap = newlyParsedGenes.find(
+          (g) =>
+            contigsMatch(g.contig, parsed.contig) &&
+            g.exons.length > 0 &&
+            Math.max(...g.exons.map((e) => e[1])) >= parsed.minPos &&
+            Math.min(...g.exons.map((e) => e[0])) <= parsed.maxPos
+        );
+        if (customOverlap) {
+          setActiveGene(customOverlap);
+          setGeneQuery(customOverlap.symbol);
+        } else {
+          const overlap = findGeneOverlappingRegion(parsed.contig, parsed.minPos, parsed.maxPos, detectedAsm);
+          setActiveGene(overlap ? toWidgetGeneModel(overlap) : undefined);
+          if (overlap) setGeneQuery(overlap.symbol);
+        }
         setInitialBounds({ start: parsed.minPos, end: parsed.maxPos });
         applyWindowToLocalParsed(parsed, parsed.contig, parsed.minPos, parsed.maxPos);
       } catch (err) {
@@ -1079,22 +1136,21 @@ export function App() {
     sortAsc,
   ]);
 
-  // Keep selectedVariant synced with enriched displayVariants / filtered list
+  // Keep selectedVariant synced ONLY when filteredVariants changes (O(1) on row click)
   useEffect(() => {
-    if (filteredVariants.length === 0) return;
-    if (!selectedVariant) {
-      setSelectedVariant(filteredVariants[0]);
+    if (filteredVariants.length === 0) {
+      setSelectedVariant(null);
       return;
     }
-    const match = filteredVariants.find(
-      (v) => v.index === selectedVariant.index && v.pos === selectedVariant.pos && v.alt === selectedVariant.alt
-    );
-    if (!match) {
-      setSelectedVariant(filteredVariants[0]);
-    } else if (match !== selectedVariant) {
-      setSelectedVariant(match);
-    }
-  }, [filteredVariants, selectedVariant]);
+    setSelectedVariant((prev) => {
+      if (!prev) return filteredVariants[0];
+      const match = filteredVariants.find(
+        (v) => v.index === prev.index && v.pos === prev.pos && v.alt === prev.alt
+      );
+      if (!match) return filteredVariants[0];
+      return match === prev ? prev : match;
+    });
+  }, [filteredVariants]);
 
   const genotypeSlice = useMemo(() => {
     if (!genotypesByIndex || sampleNames.length === 0 || filteredVariants.length === 0) return null;
@@ -1872,10 +1928,13 @@ export function App() {
           </div>
         </div>
 
-        {trackViewMode === 'density' && densityPreviewSvg ? (
-          <MemoDensitySvg html={densityPreviewSvg} />
-        ) : (
-          <>
+        {densityPreviewSvg && (
+          <div style={{ display: trackViewMode === 'density' ? 'block' : 'none' }}>
+            <MemoDensitySvg html={densityPreviewSvg} />
+          </div>
+        )}
+        {(hasOpenedLollipop || trackViewMode === 'lollipop' || !densityPreviewSvg) && (
+          <div style={{ display: trackViewMode === 'lollipop' || !densityPreviewSvg ? 'block' : 'none' }}>
             {activeGene && (
               <div className="vf-track-wrap" style={{ marginBottom: 8 }}>
                 <GeneExonTrack
@@ -1893,14 +1952,14 @@ export function App() {
                 variants={filteredVariants}
                 regionStart={regionStart}
                 regionEnd={regionEnd}
-                selectedPos={selectedVariant?.pos ?? null}
+                selectedPos={trackViewMode === 'lollipop' ? (selectedVariant?.pos ?? null) : null}
                 height={220}
                 palette="okabe-ito"
-                onSelectVariant={(v) => setSelectedVariant(v)}
+                onSelectVariant={setSelectedVariant}
                 onBrushRange={(s, e) => void handleBrushRange(s, e)}
               />
             </div>
-          </>
+          </div>
         )}
 
         {/* Selected Variant Inspector Card (gnomAD Parity + Pin for Figure + Live ClinVar + External Links) */}
@@ -2016,9 +2075,11 @@ export function App() {
                       </a>
                     </>
                   )}
-                  <a className="vf-pill" style={{ textDecoration: 'none' }} href={ucscUrl} target="_blank" rel="noreferrer">
-                    UCSC Browser ↗
-                  </a>
+                  {assembly !== 'custom' && (
+                    <a className="vf-pill" style={{ textDecoration: 'none' }} href={ucscUrl} target="_blank" rel="noreferrer">
+                      UCSC Browser ↗
+                    </a>
+                  )}
                 </div>
               </div>
 
