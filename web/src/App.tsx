@@ -372,6 +372,17 @@ export function App() {
   // Modals & studio UX toggles
   const [showSvgModal, setShowSvgModal] = useState<boolean>(false);
   const [showCliModal, setShowCliModal] = useState<boolean>(false);
+  useEffect(() => {
+    if (!showSvgModal && !showCliModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowSvgModal(false);
+        setShowCliModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showSvgModal, showCliModal]);
   const [sourcePanelExpanded, setSourcePanelExpanded] = useState<boolean>(false);
   const [pinnedIds, setPinnedIds] = useState<string[]>([]);
   const [trackViewMode, setTrackViewMode] = useState<'lollipop' | 'density'>('lollipop');

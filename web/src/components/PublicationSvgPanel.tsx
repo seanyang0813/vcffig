@@ -384,16 +384,16 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
       </div>
 
       {/* Editable Publication Title */}
-      <div style={{ marginBottom: 10 }}>
-        <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
-          <span style={{ fontWeight: 700, color: '#334155' }}>Figure Title</span>
+      <div style={{ marginBottom: 8 }}>
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+          <span style={{ fontWeight: 700, color: '#334155', whiteSpace: 'nowrap' }}>Figure Title</span>
           <input
             type="text"
             aria-label="Figure Title"
             value={titleStr}
             onChange={(e) => setTitleStr(e.target.value)}
             placeholder={initialTitle}
-            style={{ padding: '6px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+            style={{ flex: 1, padding: '5px 9px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
           />
         </label>
       </div>
@@ -402,10 +402,10 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
       <div
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))',
-          gap: 10,
-          marginBottom: 10,
-          padding: 10,
+          gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))',
+          gap: 8,
+          marginBottom: 8,
+          padding: '8px 10px',
           borderRadius: 8,
           background: '#f8fafc',
           border: '1px solid #e2e8f0',
@@ -765,7 +765,15 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
                 alt="Publication figure preview"
                 style={
                   previewFit === 'fit'
-                    ? { width: '100%', maxWidth: 740, height: 'auto', display: 'block' }
+                    ? {
+                        width: '100%',
+                        maxWidth: widthMm === 89 ? 470 : widthMm === 136 ? 630 : 780,
+                        maxHeight: 350,
+                        height: 'auto',
+                        objectFit: 'contain',
+                        display: 'block',
+                        transition: 'max-width 0.2s ease',
+                      }
                     : { width: `${widthMm}mm`, maxWidth: 'none', height: 'auto', display: 'block' }
                 }
               />
