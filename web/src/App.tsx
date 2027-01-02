@@ -36,6 +36,7 @@ import { LocalTabixVcfReader } from './lib/localTabix';
 import {
   CorsBlockedError,
   RemoteTabixVcfReader,
+  isTrustedHuggingFaceUrl,
   normalizeRemoteVcfUrl,
   resolveHuggingFaceCommitUrl,
 } from './lib/remoteTabix';
@@ -123,7 +124,13 @@ const MemoVariantRows = memo(function MemoVariantRows({
                 : '—'}
             </td>
             <td className="mono">
-              {v.af === 0 ? '0' : v.af < 0.001 ? v.af.toExponential(2) : v.af.toFixed(4)}
+              {v.af === undefined
+                ? '—'
+                : v.af === 0
+                ? '0'
+                : v.af < 0.001
+                ? v.af.toExponential(2)
+                : v.af.toFixed(4)}
             </td>
             <td>
               <span className="vf-cat-dot" style={{ background: okabeCol }} />
@@ -372,17 +379,57 @@ export function App() {
   // Modals & studio UX toggles
   const [showSvgModal, setShowSvgModal] = useState<boolean>(false);
   const [showCliModal, setShowCliModal] = useState<boolean>(false);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (!showSvgModal && !showCliModal) return;
+    if (!showSvgModal && !showCliModal) {
+      if (prevFocusRef.current && document.contains(prevFocusRef.current)) {
+        prevFocusRef.current.focus();
+      }
+      prevFocusRef.current = null;
+      return;
+    }
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusTimer = window.setTimeout(() => {
+      const container = modalRef.current;
+      if (!container) return;
+      const first = container.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      );
+      first?.focus();
+    }, 0);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowSvgModal(false);
         setShowCliModal(false);
+        return;
+      }
+      if (e.key === 'Tab' && modalRef.current) {
+        const focusables = Array.from(
+          modalRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', onKey);
+    };
   }, [showSvgModal, showCliModal]);
+  const [sourceHeaderLines, setSourceHeaderLines] = useState<string[]>([]);
+  const [truncationNotice, setTruncationNotice] = useState<string | null>(null);
   const [sourcePanelExpanded, setSourcePanelExpanded] = useState<boolean>(false);
   const [pinnedIds, setPinnedIds] = useState<string[]>([]);
   const [trackViewMode, setTrackViewMode] = useState<'lollipop' | 'density'>('lollipop');
@@ -439,6 +486,7 @@ export function App() {
       setLoading(true);
       setErrorMsg(null);
       setCorsSnippet(null);
+      setTruncationNotice(null);
       try {
         const resolvedContig = handle.resolveContig(targetContig);
         const res = await handle.queryRegion(resolvedContig, start, end, { maxVariants: 50000 });
@@ -446,18 +494,24 @@ export function App() {
         setRegionStart(start);
         setRegionEnd(end);
         setVariants(res.variants);
+        setSourceHeaderLines(handle.headerLines);
         setSampleNames(handle.sampleNames);
         setGenotypesByIndex(res.genotypesByIndex);
         setSelectedVariant(res.variants[0] ?? null);
         setPinnedIds([]);
         setTrackViewMode(res.variants.length > 500 ? 'density' : 'lollipop');
         setSourcePanelExpanded(false);
+        if (res.truncated) {
+          setTruncationNotice(
+            `Window truncated at ${res.variants.length.toLocaleString()} of ${res.totalInWindow.toLocaleString()} variants in ${resolvedContig}:${start.toLocaleString()}–${end.toLocaleString()}. Zoom into a narrower region for complete counts.`
+          );
+        }
         const isRemote = handle instanceof RemoteTabixVcfReader;
         const suffix = isRemote
           ? `${(res.bytesRead / 1024).toFixed(1)} KB streamed in ${res.sliceOps} Range reqs · 0 backend servers`
           : '0 bytes uploaded';
         setStatusMsg(
-          `Loaded ${res.variants.length.toLocaleString()} variants in ${resolvedContig}:${start.toLocaleString()}–${end.toLocaleString()} (${res.elapsedMs.toFixed(0)} ms · ${suffix})`
+          `Loaded ${res.variants.length.toLocaleString()}${res.truncated ? ` (truncated from ${res.totalInWindow.toLocaleString()})` : ''} variants in ${resolvedContig}:${start.toLocaleString()}–${end.toLocaleString()} (${res.elapsedMs.toFixed(0)} ms · ${suffix})`
         );
       } catch (err) {
         if (err instanceof CorsBlockedError) {
@@ -482,11 +536,19 @@ export function App() {
       setRegionStart(start);
       setRegionEnd(end);
       setVariants(inWin);
+      setSourceHeaderLines(parsed.headerLines);
       setSampleNames(parsed.sampleNames);
       setGenotypesByIndex(parsed.genotypesByIndex);
       setSelectedVariant(inWin[0] ?? null);
+      if (parsed.truncated) {
+        setTruncationNotice(
+          `Unindexed local file truncated at ${parsed.totalVariantsParsed.toLocaleString()} records (file contains at least ${parsed.totalRecordsSeen.toLocaleString()} records). Select both ${parsed.fileName} and its .tbi index for complete random-access loading.`
+        );
+      } else {
+        setTruncationNotice(null);
+      }
       setStatusMsg(
-        `Showing ${inWin.length.toLocaleString()} / ${parsed.variants.length.toLocaleString()} local variants in ${targetContig}:${start.toLocaleString()}–${end.toLocaleString()} (0 bytes uploaded)`
+        `Showing ${inWin.length.toLocaleString()} / ${parsed.variants.length.toLocaleString()}${parsed.truncated ? '+' : ''} local variants in ${targetContig}:${start.toLocaleString()}–${end.toLocaleString()} (0 bytes uploaded)`
       );
     },
     []
@@ -589,8 +651,9 @@ export function App() {
       setPinnedIds([]);
       setCustomGenes([]);
 
-      const token = (opts.bearerToken ?? hfTokenInput).trim();
-      if (token) {
+      const isHfHost = isTrustedHuggingFaceUrl(normalized);
+      const token = isHfHost && !opts.presetId ? (opts.bearerToken ?? hfTokenInput).trim() : '';
+      if (token && isHfHost) {
         try {
           sessionStorage.setItem(HF_TOKEN_STORAGE_KEY, token);
         } catch {
@@ -601,7 +664,7 @@ export function App() {
       try {
         const handle = await RemoteTabixVcfReader.open(normalized, {
           tbiUrl: opts.tbiUrl ?? (remoteTbiInput.trim() || undefined),
-          bearerToken: token || undefined,
+          bearerToken: isHfHost && token ? token : undefined,
         });
         setTabixHandle(handle);
         setLocalParsed(null);
@@ -1129,8 +1192,14 @@ export function App() {
     const sorted = [...base].sort((a, b) => {
       let cmp = 0;
       if (sortKey === 'pos') cmp = a.pos - b.pos;
-      else if (sortKey === 'af') cmp = a.af - b.af;
-      else cmp = CATEGORY_META[a.category].order - CATEGORY_META[b.category].order;
+      else if (sortKey === 'af') {
+        const aMissing = a.af === undefined || !Number.isFinite(a.af);
+        const bMissing = b.af === undefined || !Number.isFinite(b.af);
+        if (aMissing && bMissing) cmp = a.pos - b.pos;
+        else if (aMissing) return 1;
+        else if (bMissing) return -1;
+        else cmp = (a.af as number) - (b.af as number);
+      } else cmp = CATEGORY_META[a.category].order - CATEGORY_META[b.category].order;
       return sortAsc ? cmp : -cmp;
     });
     return sorted;
@@ -1180,6 +1249,7 @@ export function App() {
     let missense = 0;
     let synonymous = 0;
     let singletons = 0;
+    let missingAfCount = 0;
     let homozygotes = 0;
     let hasHomField = false;
     for (const v of filteredVariants) {
@@ -1190,7 +1260,11 @@ export function App() {
       } else if (v.category === 'synonymous') {
         synonymous++;
       }
-      if (v.ac !== undefined ? v.ac <= 1 : v.af === 0) singletons++;
+      if (v.af === undefined && v.ac === undefined) {
+        missingAfCount++;
+      } else if (v.ac !== undefined ? v.ac <= 1 : v.af === 0) {
+        singletons++;
+      }
       if (v.nhomalt !== undefined) {
         hasHomField = true;
         homozygotes += v.nhomalt;
@@ -1202,6 +1276,7 @@ export function App() {
       missense,
       synonymous,
       singletons,
+      missingAfCount,
       homozygotes,
       hasHomField,
     };
@@ -1813,11 +1888,11 @@ export function App() {
           <button
             type="button"
             className="vf-btn vf-btn-primary"
-            disabled={filteredVariants.length === 0}
+            disabled={displayVariants.length === 0}
             title="Open Illustrator/Inkscape-clean Publication Figure Studio (89mm / 136mm / 180mm, 300-DPI PNG, caption)"
             onClick={() => setShowSvgModal(true)}
           >
-            Download Publication SVG{pinnedIds.length > 0 ? ` · ${pinnedIds.length} pinned` : ''}
+            Design Figure{pinnedIds.length > 0 ? ` · ${pinnedIds.length} pinned` : ''}
           </button>
         </div>
 
@@ -1832,6 +1907,37 @@ export function App() {
           {statusMsg && <span>{loading ? 'Loading…' : statusMsg}</span>}
         </div>
       </section>
+
+      {truncationNotice && (
+        <div className="vf-banner vf-banner-warn" role="alert">
+          <strong>Data truncated:</strong> {truncationNotice}
+        </div>
+      )}
+
+      {localParsed && localParsed.contigSummaries.length > 1 && (
+        <div className="vf-banner vf-banner-info" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span>
+            <strong>Multi-contig local VCF:</strong> Loaded {localParsed.totalVariantsParsed.toLocaleString()} variants across{' '}
+            {localParsed.contigSummaries.length} contigs — viewing <strong>{contig}</strong>:
+          </span>
+          {localParsed.contigSummaries.map((cs) => (
+            <button
+              key={cs.contig}
+              type="button"
+              className={`vf-pill${contigsMatch(cs.contig, contig) ? ' active' : ''}`}
+              onClick={() => {
+                const overlap = findGeneOverlappingRegion(cs.contig, cs.minPos, cs.maxPos, assembly);
+                setActiveGene(overlap ? toWidgetGeneModel(overlap) : undefined);
+                if (overlap) setGeneQuery(overlap.symbol);
+                setInitialBounds({ start: cs.minPos, end: cs.maxPos });
+                applyWindowToLocalParsed(localParsed, cs.contig, cs.minPos, cs.maxPos);
+              }}
+            >
+              {cs.contig} ({cs.count.toLocaleString()})
+            </button>
+          ))}
+        </div>
+      )}
 
       {clinvarOverlayErr && (
         <div className="vf-banner vf-banner-warn">
@@ -1866,7 +1972,14 @@ export function App() {
           </div>
           <div className="vf-kpi">
             <div className="vf-kpi-label">Singletons (AC≤1)</div>
-            <div className="vf-kpi-val">{kpiStats.singletons.toLocaleString()}</div>
+            <div className="vf-kpi-val">
+              {kpiStats.singletons.toLocaleString()}
+              {kpiStats.missingAfCount > 0 && (
+                <span style={{ fontSize: 11, fontWeight: 600, marginLeft: 6, color: '#64748b' }}>
+                  ({kpiStats.missingAfCount.toLocaleString()} no AF)
+                </span>
+              )}
+            </div>
           </div>
           {kpiStats.hasHomField && (
             <div className="vf-kpi">
@@ -2047,7 +2160,13 @@ export function App() {
                   <span>
                     <strong>AF:</strong>{' '}
                     <span className="mono">
-                      {v.af === 0 ? '0' : v.af < 0.001 ? v.af.toExponential(2) : v.af.toFixed(4)}
+                      {v.af === undefined
+                        ? '—'
+                        : v.af === 0
+                        ? '0'
+                        : v.af < 0.001
+                        ? v.af.toExponential(2)
+                        : v.af.toFixed(4)}
                     </span>
                   </span>
                   {v.ac !== undefined && v.an !== undefined && (
@@ -2222,6 +2341,7 @@ export function App() {
                     contig,
                     assembly,
                     sourceUrl: sourceName || 'local.vcf.gz',
+                    headerLines: sourceHeaderLines,
                   }),
                   `${activeGene?.symbol || contig}_filtered.vcf`,
                   'text/plain;charset=utf-8'
@@ -2267,6 +2387,18 @@ export function App() {
               onTogglePin={togglePinVariant}
             />
           </table>
+          {filteredVariants.length === 0 && displayVariants.length > 0 && (
+            <div className="vf-meta" style={{ padding: '14px 12px', textAlign: 'center' }}>
+              {passOnly && displayVariants.every((v) => !v.filter || v.filter === '.') ? (
+                <>
+                  <strong>0 variants passed FILTER=PASS:</strong> all {displayVariants.length.toLocaleString()} variants in this window have{' '}
+                  <code>FILTER=.</code> (unassessed in VCF 4.3). Uncheck <strong>PASS only</strong> to include unassessed records.
+                </>
+              ) : (
+                <>0 of {displayVariants.length.toLocaleString()} variants match the active filters.</>
+              )}
+            </div>
+          )}
         </div>
         {filteredVariants.length > tableLimit && (
           <div className="vf-meta" style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
@@ -2286,29 +2418,58 @@ export function App() {
       </section>
 
       {/* Publication SVG Modal */}
-      {showSvgModal && (
-        <div className="vf-modal-backdrop" onClick={() => setShowSvgModal(false)}>
-          <div className="vf-modal" onClick={(e) => e.stopPropagation()}>
-            <PublicationSvgPanel
-              contig={contig}
-              regionStart={regionStart}
-              regionEnd={regionEnd}
-              assembly={assembly}
-              variants={filteredVariants}
-              gene={activeGene}
-              defaultPassOnly={passOnly}
-              pinnedHighlightIds={pinnedIds}
-              sourceLabel={sourceName || 'local.vcf.gz'}
-              onClose={() => setShowSvgModal(false)}
-            />
+      {showSvgModal && (() => {
+        const mappedAfMax =
+          afBucket === 'ultra' ? '0.0001' : afBucket === 'rare' ? '0.001' : afBucket === 'low' ? '0.01' : '';
+        const unrep: string[] = [];
+        if (tableSearch.trim()) unrep.push(`search "${tableSearch.trim()}"`);
+        if (clinvarOverlayOn && clinvarOnlyFilter) unrep.push('ClinVar hits only');
+        if (afBucket === 'missing' || afBucket === 'singleton' || afBucket === 'common') {
+          unrep.push(`AF bucket "${afBucket}"`);
+        }
+        return (
+          <div className="vf-modal-backdrop" onClick={() => setShowSvgModal(false)}>
+            <div
+              ref={modalRef}
+              className="vf-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Publication Figure Studio"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <PublicationSvgPanel
+                contig={contig}
+                regionStart={regionStart}
+                regionEnd={regionEnd}
+                assembly={assembly}
+                variants={displayVariants}
+                gene={activeGene}
+                defaultPassOnly={passOnly}
+                defaultCategories={categoryFilter !== 'all' ? [categoryFilter] : []}
+                defaultAfMax={mappedAfMax}
+                unrepresentedExplorerFilters={unrep}
+                truncationWarning={truncationNotice}
+                pinnedHighlightIds={pinnedIds}
+                sourceLabel={sourceName || 'local.vcf.gz'}
+                onClose={() => setShowSvgModal(false)}
+              />
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* CLI & Coding Agent Skill Modal */}
       {showCliModal && (
         <div className="vf-modal-backdrop" onClick={() => setShowCliModal(false)}>
-          <div className="vf-modal" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={modalRef}
+            className="vf-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Headless CLI and Coding-Agent Skill"
+            style={{ maxWidth: 680 }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="vf-section-head">
               <h3>Headless CLI (vcf-fig) &amp; Coding-Agent Skill</h3>
               <button type="button" className="vf-btn" onClick={() => setShowCliModal(false)}>

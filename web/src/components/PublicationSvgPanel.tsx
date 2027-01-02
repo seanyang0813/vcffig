@@ -23,6 +23,10 @@ interface PublicationSvgPanelProps {
   gene?: GeneModel;
   defaultTitle?: string;
   defaultPassOnly?: boolean;
+  defaultCategories?: VariantConsequenceCategory[];
+  defaultAfMax?: string;
+  unrepresentedExplorerFilters?: string[];
+  truncationWarning?: string | null;
   pinnedHighlightIds?: string[];
   sourceLabel?: string;
   onClose?: () => void;
@@ -77,6 +81,10 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
     gene,
     defaultTitle,
     defaultPassOnly = false,
+    defaultCategories = [],
+    defaultAfMax = '',
+    unrepresentedExplorerFilters = [],
+    truncationWarning = null,
     pinnedHighlightIds = [],
     sourceLabel,
     onClose,
@@ -93,8 +101,8 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
   const [mode, setMode] = useState<PlotMode>(variants.length > 150 ? 'density' : 'lollipop');
   const [intronScale, setIntronScale] = useState<IntronScaleMode>(gene && gene.exons.length >= 2 ? 'compressed' : 'linear');
   const [passOnly, setPassOnly] = useState<boolean>(defaultPassOnly);
-  const [afMaxStr, setAfMaxStr] = useState<string>('');
-  const [selectedCats, setSelectedCats] = useState<VariantConsequenceCategory[]>([]);
+  const [afMaxStr, setAfMaxStr] = useState<string>(defaultAfMax);
+  const [selectedCats, setSelectedCats] = useState<VariantConsequenceCategory[]>(defaultCategories);
   const [highlightStr, setHighlightStr] = useState<string>(pinnedHighlightIds.join(', '));
   const [maxLabels, setMaxLabels] = useState<number>(6);
   const [previewFit, setPreviewFit] = useState<'fit' | 'actual'>('fit');
@@ -728,6 +736,40 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
             </div>
           </div>
 
+          {truncationWarning && (
+            <div
+              role="alert"
+              style={{
+                padding: '7px 10px',
+                borderRadius: 6,
+                background: '#fef3c7',
+                border: '1px solid #f59e0b',
+                color: '#92400e',
+                fontSize: 12,
+                marginBottom: 8,
+              }}
+            >
+              ⚠ {truncationWarning}
+            </div>
+          )}
+
+          {unrepresentedExplorerFilters.length > 0 && (
+            <div
+              role="status"
+              style={{
+                padding: '7px 10px',
+                borderRadius: 6,
+                background: '#eff6ff',
+                border: '1px solid #93c5fd',
+                color: '#1e3a8a',
+                fontSize: 12,
+                marginBottom: 8,
+              }}
+            >
+              ℹ Reproducible CLI mode: Figure Studio plots the full genomic window using the Studio filters above (matching <code>Copy vcf-fig CLI</code> byte-for-byte). Explorer-only filters not represented in CLI flags (<strong>{unrepresentedExplorerFilters.join(', ')}</strong>) are not applied here.
+            </div>
+          )}
+
           {rendered.data.report.warnings.length > 0 && (
             <div
               role="alert"
@@ -768,7 +810,7 @@ export function PublicationSvgPanel(props: PublicationSvgPanelProps) {
                     ? {
                         width: '100%',
                         maxWidth: widthMm === 89 ? 470 : widthMm === 136 ? 630 : 780,
-                        maxHeight: 350,
+                        maxHeight: 'min(340px, 38vh)',
                         height: 'auto',
                         objectFit: 'contain',
                         display: 'block',

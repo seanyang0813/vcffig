@@ -1,11 +1,14 @@
 import { TabixIndexedFile } from '@gmod/tabix';
 import {
   detectAssemblyFromHeader,
+  isTrustedHuggingFaceUrl,
   parseVcfLineToVisualVariant,
   type DetectedAssembly,
   type VisualVariant,
 } from '@vcffig/vcf-core';
 import type { LocalTabixQueryResult } from './localTabix';
+
+export { isTrustedHuggingFaceUrl };
 
 export const BUCKET_CORS_SNIPPET = `[
   {
@@ -118,12 +121,15 @@ export async function resolveHuggingFaceCommitUrl(
   return { pinnedUrl: normalized, datasetRepo: repo, alreadyPinned: false };
 }
 
-function buildHeaders(rangeValue?: string, bearerToken?: string): Record<string, string> {
+function buildHeaders(url: string, rangeValue?: string, bearerToken?: string): Record<string, string> {
   // Single CORS-safelisted Range GET header only (no Cache-Control, no Pragma, no HEAD)
   // for Hugging Face Xet bridge & Safari compatibility.
+  // Security: NEVER send Bearer credentials to non-Hugging-Face origins (e.g. NCBI, AWS, custom URLs).
   const headers: Record<string, string> = {};
   if (rangeValue) headers.Range = rangeValue;
-  if (bearerToken) headers.Authorization = `Bearer ${bearerToken}`;
+  if (bearerToken && isTrustedHuggingFaceUrl(url)) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  }
   return headers;
 }
 
@@ -137,11 +143,14 @@ class RemoteRangeFilehandle {
   bytesRead = 0;
   rangeRequests = 0;
   private knownSize: number | null = null;
+  private readonly scopedBearerToken?: string;
 
   constructor(
     private readonly url: string,
-    private readonly bearerToken?: string
-  ) {}
+    bearerToken?: string
+  ) {
+    this.scopedBearerToken = bearerToken && isTrustedHuggingFaceUrl(url) ? bearerToken : undefined;
+  }
 
   resetMetrics(): void {
     this.bytesRead = 0;
@@ -153,7 +162,7 @@ class RemoteRangeFilehandle {
     try {
       res = await fetch(this.url, {
         method: 'GET',
-        headers: buildHeaders(rangeValue, this.bearerToken),
+        headers: buildHeaders(this.url, rangeValue, this.scopedBearerToken),
       });
     } catch (err) {
       if (err instanceof TypeError) {
@@ -289,6 +298,7 @@ export class RemoteTabixVcfReader {
       if (ln.startsWith('##')) {
         inst.headerLines.push(ln);
       } else if (ln.startsWith('#CHROM')) {
+        inst.headerLines.push(ln);
         const cols = ln.split('\t');
         if (cols.length > 9) inst.sampleNames = cols.slice(9);
       }
@@ -330,15 +340,29 @@ export class RemoteTabixVcfReader {
     const genotypesByIndex = new Map<number, string[]>();
     let indelCount = 0;
     let multiallelicCount = 0;
+    let truncated = false;
+    let totalInWindow = 0;
 
     await this.tabix.getLines(targetContig, Math.max(0, start - 1), end, (line: string) => {
       if (!line || line.charCodeAt(0) === 35) return;
-      if (variants.length >= maxVariants) return;
+      if (variants.length >= maxVariants) {
+        const t1 = line.indexOf('\t');
+        const t2 = t1 !== -1 ? line.indexOf('\t', t1 + 1) : -1;
+        if (t1 !== -1 && t2 !== -1) {
+          const p = parseInt(line.slice(t1 + 1, t2), 10);
+          if (Number.isFinite(p) && p >= start && p <= end) {
+            totalInWindow++;
+            truncated = true;
+          }
+        }
+        return;
+      }
       const idx = variants.length;
       const captureGt = this.sampleNames.length > 0 && variants.length < 8000;
       const parsed = parseVcfLineToVisualVariant(line, idx, this.sampleNames, captureGt);
       if (!parsed) return;
       if (parsed.variant.pos < start || parsed.variant.pos > end) return;
+      totalInWindow++;
       if (parsed.isIndel) indelCount++;
       if (parsed.isMultiallelic) multiallelicCount++;
       if (parsed.gtRow) genotypesByIndex.set(idx, parsed.gtRow);
@@ -350,6 +374,8 @@ export class RemoteTabixVcfReader {
       genotypesByIndex,
       indelCount,
       multiallelicCount,
+      truncated,
+      totalInWindow,
       bytesRead: this.vcfHandle.bytesRead + this.tbiHandle.bytesRead,
       sliceOps: this.vcfHandle.rangeRequests + this.tbiHandle.rangeRequests,
       elapsedMs: performance.now() - t0,

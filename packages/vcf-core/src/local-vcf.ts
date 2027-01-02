@@ -3,15 +3,25 @@ import { CATEGORY_META, classifyVariant, type VisualVariant } from './types.js';
 
 export type DetectedAssembly = 'GRCh38' | 'GRCh37' | 'unknown';
 
+export interface ContigSummary {
+  contig: string;
+  count: number;
+  minPos: number;
+  maxPos: number;
+}
+
 export interface LocalVcfParseResult {
   fileName: string;
   fileSizeBytes: number;
   contig: string;
   contigsSeen: string[];
+  contigSummaries: ContigSummary[];
+  headerLines: string[];
   assembly: DetectedAssembly;
   assemblyReason: string;
   sampleNames: string[];
   totalVariantsParsed: number;
+  totalRecordsSeen: number;
   truncated: boolean;
   indelCount: number;
   multiallelicCount: number;
@@ -20,6 +30,21 @@ export interface LocalVcfParseResult {
   variants: VisualVariant[];
   /** Optional per-variant genotype strings keyed by variant index (populated when file has samples & <= 20k rows). */
   genotypesByIndex?: Map<number, string[]>;
+}
+
+/**
+ * Returns true ONLY for HTTPS URLs hosted on Hugging Face (`huggingface.co` or `*.huggingface.co`).
+ * Used to strictly isolate Hugging Face Bearer tokens so credentials are never sent to NCBI, AWS, or third-party hosts.
+ */
+export function isTrustedHuggingFaceUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'huggingface.co' || host.endsWith('.huggingface.co');
+  } catch {
+    return false;
+  }
 }
 
 const KNOWN_CONTIG_LENGTHS: Array<{ len: number; assembly: DetectedAssembly; label: string }> = [
@@ -187,7 +212,7 @@ export function parseVcfLineToVisualVariant(
     ref,
     alt,
     filter,
-    af: af ?? 0,
+    af,
     ac,
     an,
     nhomalt: parseFirstNum(info.nhomalt),
@@ -198,6 +223,7 @@ export function parseVcfLineToVisualVariant(
     clnsig,
     geneInfo: info.GENEINFO,
     clndn: info.CLNDN,
+    rawLine: line,
     category,
     color: meta.color,
     label: `${contig}:${pos.toLocaleString()} ${ref}>${alt}`,
@@ -225,7 +251,7 @@ export async function parseLocalVcfFile(
       `${fileName} is ${(file.size / (1024 * 1024)).toFixed(1)} MB (unindexed in-browser limit: ${(
         maxFileBytes /
         (1024 * 1024)
-      ).toFixed(0)} MB). Select BOTH ${fileName} + ${fileName}.tbi together for instant 50 GB+ local gene seeking, or pack with 'ozl-vcf pack'.`
+      ).toFixed(0)} MB). Select BOTH ${fileName} + ${fileName}.tbi together for instant multi-GB local gene seeking.`
     );
   }
 
@@ -236,17 +262,15 @@ export async function parseLocalVcfFile(
 
   const headerLines: string[] = [];
   let sampleNames: string[] = [];
-  const contigsSet = new Set<string>();
+  const contigMap = new Map<string, ContigSummary>();
   const variants: VisualVariant[] = [];
   const genotypesByIndex = new Map<number, string[]>();
 
   let leftover = '';
   let truncated = false;
+  let totalRecordsSeen = 0;
   let indelCount = 0;
   let multiallelicCount = 0;
-  let minPos = Number.POSITIVE_INFINITY;
-  let maxPos = 0;
-  let primaryContig = '';
 
   const processLine = (line: string): boolean => {
     if (!line) return true;
@@ -255,115 +279,44 @@ export async function parseLocalVcfFile(
       return true;
     }
     if (line.startsWith('#CHROM')) {
+      headerLines.push(line);
       const cols = line.split('\t');
       if (cols.length > 9) sampleNames = cols.slice(9);
       return true;
     }
+    if (line.startsWith('#')) return true;
+
+    totalRecordsSeen++;
     if (variants.length >= maxVariants) {
       truncated = true;
       return false;
     }
 
-    const cols = line.split('\t');
-    if (cols.length < 8) return true;
-    const contig = cols[0];
-    const pos = parseInt(cols[1], 10);
-    if (!Number.isFinite(pos)) return true;
-
-    if (!primaryContig) primaryContig = contig;
-    contigsSet.add(contig);
-    // Keep the first contig focused so coordinate scales stay clean on multi-contig local VCFs
-    if (contig !== primaryContig) return true;
-
-    const ref = cols[3];
-    const alt = cols[4];
-    const filter = cols[6] || '.';
-    const info = parseInfoMap(cols[7]);
-
-    if (alt.includes(',')) multiallelicCount++;
-    const firstAlt = alt.split(',')[0];
-    if (ref.length !== firstAlt.length || ref.length > 1 || firstAlt.length > 1) indelCount++;
-
-    let af = parseFirstNum(info.AF) ?? parseFirstNum(info.AF_grpmax) ?? parseFirstNum(info.AF_TGP);
-    const ac = parseFirstNum(info.AC);
-    const an = parseFirstNum(info.AN);
-
-    // Derive AF from sample GTs if INFO/AF is absent in a local cohort VCF
-    let gtRow: string[] | undefined;
-    if (sampleNames.length > 0 && cols.length > 9) {
-      const formatParts = (cols[8] || 'GT').split(':');
-      const gtIdx = Math.max(0, formatParts.indexOf('GT'));
-      let altAlleles = 0;
-      let totalAlleles = 0;
-      const shouldKeepGt = variants.length < 10000 && sampleNames.length <= 2600;
-      if (shouldKeepGt) gtRow = new Array<string>(sampleNames.length);
-      for (let s = 0; s < sampleNames.length; s++) {
-        const cell = cols[9 + s] ?? './.';
-        const gt = gtIdx === 0 ? cell.split(':')[0] : cell.split(':')[gtIdx] ?? './.';
-        if (gtRow) gtRow[s] = gt;
-        if (af === undefined) {
-          for (const a of gt.split(/[|/]/)) {
-            if (a === '.' || a === '') continue;
-            totalAlleles++;
-            if (a !== '0') altAlleles++;
-          }
-        }
-      }
-      if (af === undefined && totalAlleles > 0) {
-        af = altAlleles / totalAlleles;
-      }
-    }
-
-    if (af === undefined && ac !== undefined && an !== undefined && an > 0) {
-      af = ac / an;
-    }
-
-    const clnsig = info.CLNSIG;
-    const { vepSummary, hgvsp } = extractVepFields(info);
-    const consequence = info.MC;
-    const category = classifyVariant(clnsig, vepSummary ?? consequence);
-    const meta = CATEGORY_META[category];
-
-    const afAfr = parseFirstNum(info.AF_afr ?? info.AFR_AF);
-    const afAmr = parseFirstNum(info.AF_amr ?? info.AMR_AF);
-    const afEas = parseFirstNum(info.AF_eas ?? info.EAS_AF);
-    const afNfe = parseFirstNum(info.AF_nfe ?? info.EUR_AF);
-    const afSas = parseFirstNum(info.AF_sas ?? info.SAS_AF);
-    const hasAnc = afAfr !== undefined || afAmr !== undefined || afEas !== undefined || afNfe !== undefined || afSas !== undefined;
-
     const idx = variants.length;
+    const shouldKeepGt = sampleNames.length > 0 && idx < 10000 && sampleNames.length <= 2600;
+    const parsed = parseVcfLineToVisualVariant(line, idx, sampleNames, shouldKeepGt);
+    if (!parsed) return true;
+
+    const { variant, gtRow, isIndel, isMultiallelic } = parsed;
+    if (isIndel) indelCount++;
+    if (isMultiallelic) multiallelicCount++;
     if (gtRow) genotypesByIndex.set(idx, gtRow);
 
-    if (pos < minPos) minPos = pos;
-    if (pos > maxPos) maxPos = pos;
-
-    const v: VisualVariant = {
-      index: idx,
-      contig,
-      pos,
-      id: cols[2] && cols[2] !== '.' ? cols[2] : undefined,
-      ref,
-      alt,
-      filter,
-      af: af ?? 0,
-      ac,
-      an,
-      nhomalt: parseFirstNum(info.nhomalt),
-      grpmax: info.grpmax,
-      vepSummary,
-      hgvsp,
-      consequence,
-      clnsig,
-      geneInfo: info.GENEINFO,
-      clndn: info.CLNDN,
-      category,
-      color: meta.color,
-      label: `${contig}:${pos.toLocaleString()} ${ref}>${alt}`,
-    };
-    if (hasAnc) {
-      v.ancestryAf = { AFR: afAfr, AMR: afAmr, EAS: afEas, NFE: afNfe, SAS: afSas };
+    const existing = contigMap.get(variant.contig);
+    if (existing) {
+      existing.count++;
+      if (variant.pos < existing.minPos) existing.minPos = variant.pos;
+      if (variant.pos > existing.maxPos) existing.maxPos = variant.pos;
+    } else {
+      contigMap.set(variant.contig, {
+        contig: variant.contig,
+        count: 1,
+        minPos: variant.pos,
+        maxPos: variant.pos,
+      });
     }
-    variants.push(v);
+
+    variants.push(variant);
     return true;
   };
 
@@ -389,21 +342,26 @@ export async function parseLocalVcfFile(
   }
 
   const { assembly, reason } = detectAssemblyFromHeader(headerLines);
+  const contigSummaries = Array.from(contigMap.values());
+  const firstSummary = contigSummaries[0];
 
   return {
     fileName,
     fileSizeBytes: file.size,
-    contig: primaryContig || '1',
-    contigsSeen: Array.from(contigsSet),
+    contig: firstSummary?.contig || '1',
+    contigsSeen: contigSummaries.map((c) => c.contig),
+    contigSummaries,
+    headerLines,
     assembly,
     assemblyReason: reason,
     sampleNames,
     totalVariantsParsed: variants.length,
+    totalRecordsSeen,
     truncated,
     indelCount,
     multiallelicCount,
-    minPos: Number.isFinite(minPos) ? minPos : 1,
-    maxPos: maxPos > 0 ? maxPos : 100000,
+    minPos: firstSummary ? firstSummary.minPos : 1,
+    maxPos: firstSummary ? firstSummary.maxPos : 100000,
     variants,
     genotypesByIndex: genotypesByIndex.size > 0 ? genotypesByIndex : undefined,
   };

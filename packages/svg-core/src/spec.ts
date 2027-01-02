@@ -69,7 +69,7 @@ export interface CoreVariant {
   ref: string;
   alt: string;
   filter?: string;
-  af: number;
+  af?: number;
   ac?: number;
   an?: number;
   clnsig?: string;

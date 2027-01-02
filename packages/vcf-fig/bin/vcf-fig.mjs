@@ -207,7 +207,7 @@ function parseVcfLineToCoreVariant(line) {
     ref: cols[3],
     alt: cols[4],
     filter: cols[6] || '.',
-    af: af ?? 0,
+    af,
     ac,
     an,
     clnsig: info.CLNSIG,

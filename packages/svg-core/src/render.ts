@@ -365,26 +365,38 @@ export function renderFigureSvg(
     (v) => contigsMatch(v.contig, region.contig) && v.pos >= region.start && v.pos <= region.end
   );
 
-  // 2. Apply FigureSpec filters
+  // 2. Apply FigureSpec filters strictly (no silent bypass for pinned/highlighted IDs)
   const f = spec.filters;
   const csqFilters = f?.consequences && f.consequences.length > 0 ? f.consequences : null;
   const highlightSet = new Set((f?.highlightIds ?? []).map((s) => s.toLowerCase()));
+  let excludedHighlights = 0;
+  let excludedMissingAf = 0;
 
   const filtered = inWindow.filter((v) => {
     const hl = isHighlighted(v, highlightSet);
-    if (hl) return true; // always keep explicitly highlighted variants
-    if (f?.passOnly && v.filter && v.filter !== 'PASS' && v.filter !== '.') return false;
-    if (f?.afMax !== undefined && Number.isFinite(v.af) && v.af > f.afMax) return false;
-    if (csqFilters) {
+    let keep = true;
+    if (f?.passOnly && v.filter !== 'PASS') {
+      keep = false;
+    }
+    if (keep && f?.afMax !== undefined) {
+      if (v.af === undefined || !Number.isFinite(v.af)) {
+        excludedMissingAf++;
+        keep = false;
+      } else if (v.af > f.afMax) {
+        keep = false;
+      }
+    }
+    if (keep && csqFilters) {
       const cat = classifyCoreVariant(v);
       const soHay = `${v.vepSummary ?? ''} ${v.consequence ?? ''}`.toLowerCase();
       const matched = csqFilters.some((q) => {
         if (CATEGORY_SET.has(q)) return cat === q;
         return soHay.includes(q);
       });
-      if (!matched) return false;
+      if (!matched) keep = false;
     }
-    return true;
+    if (!keep && hl) excludedHighlights++;
+    return keep;
   });
 
   // Deterministic sort by genomic position, then ref/alt (skip O(N log N) sort when already ordered)
@@ -420,7 +432,8 @@ export function renderFigureSvg(
   // Determine lollipop sub-mode: Population AF vs. ProteinPaint/cBioPortal Site-Recurrence
   let afPositiveCount = 0;
   for (let i = 0; i < plotted.length; i++) {
-    if (plotted[i].af > 0) afPositiveCount++;
+    const afVal = plotted[i].af;
+    if (afVal !== undefined && afVal > 0) afPositiveCount++;
   }
   const useRecurrenceLollipop =
     spec.layout.mode === 'lollipop' &&
@@ -749,7 +762,7 @@ export function renderFigureSvg(
         const cat = plottedCats[i];
         const hl = isHighlighted(v, highlightSet);
         const x = mapper.mapX(v.pos);
-        const safeAf = v.af > 0 ? Math.min(1, v.af) : 1e-6;
+        const safeAf = v.af !== undefined && v.af > 0 ? Math.min(1, v.af) : 1e-6;
         const negLog = Math.min(6, Math.max(0, -Math.log10(safeAf)));
         const y = axisBottom - (negLog / 6) * (plotH - 4);
         const radius = hl ? 3.3 : cat === 'pathogenic' || cat === 'plof' ? 2.3 : 1.85;
@@ -788,7 +801,10 @@ export function renderFigureSvg(
         const pa = OKABE_ITO_PALETTE[a.cat].priority;
         const pb = OKABE_ITO_PALETTE[b.cat].priority;
         if (pa !== pb) return pa - pb;
-        return a.v.af - b.v.af || a.v.pos - b.v.pos;
+        const aAf = a.v.af !== undefined && Number.isFinite(a.v.af) ? a.v.af : Number.POSITIVE_INFINITY;
+        const bAf = b.v.af !== undefined && Number.isFinite(b.v.af) ? b.v.af : Number.POSITIVE_INFINITY;
+        if (aAf !== bAf) return aAf - bAf;
+        return a.v.pos - b.v.pos;
       });
 
     labelsRequested =
@@ -939,8 +955,24 @@ export function renderFigureSvg(
       `No variants found in ${region.contig}:${region.start}-${region.end}. Verify contig naming (e.g. "${region.contig}" vs "${region.contig.startsWith('chr') ? region.contig.slice(3) : `chr${region.contig}`}") and genome build (${spec.assembly}).`
     );
   } else if (plotted.length === 0) {
+    if (f?.passOnly && inWindow.every((v) => !v.filter || v.filter === '.')) {
+      warnings.push(
+        `0 variants passed FILTER=PASS (all ${inWindow.length.toLocaleString('en-US')} variants in window have FILTER='.' unassessed). Disable passOnly to include unassessed records.`
+      );
+    } else {
+      warnings.push(
+        `${inWindow.length.toLocaleString('en-US')} variants exist in window, but 0 passed filters. Relax passOnly, afMax, or consequences.`
+      );
+    }
+  }
+  if (excludedHighlights > 0) {
     warnings.push(
-      `${inWindow.length.toLocaleString('en-US')} variants exist in window, but 0 passed filters. Relax passOnly, afMax, or consequences.`
+      `${excludedHighlights} pinned/highlighted variant(s) excluded by active filters (passOnly/afMax/consequences). Relax filters to include them.`
+    );
+  }
+  if (excludedMissingAf > 0 && f?.afMax !== undefined) {
+    warnings.push(
+      `${excludedMissingAf.toLocaleString('en-US')} variant(s) without AF were excluded by afMax ≤ ${f.afMax}.`
     );
   }
   if (spec.layout.mode === 'lollipop' && drawnStemCount > 150) {

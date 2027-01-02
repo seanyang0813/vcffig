@@ -156,8 +156,9 @@ function escXml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function fmtAfPub(af: number): string {
-  if (!Number.isFinite(af) || af === 0) return '0';
+function fmtAfPub(af?: number): string {
+  if (af === undefined || !Number.isFinite(af)) return '—';
+  if (af === 0) return '0';
   return af < 0.001 ? af.toExponential(2) : af.toFixed(4);
 }
 
@@ -395,7 +396,7 @@ export function exportPublicationSvg(opts: PublicationSvgOptions): string {
   for (const v of ordered) {
     const x = padL + ((v.pos - regionStart) / span) * plotW;
     if (x < padL || x > padL + plotW) continue;
-    const negLog = v.af > 0 ? Math.min(yMax, Math.max(0, -Math.log10(v.af))) : yMax;
+    const negLog = v.af !== undefined && v.af > 0 ? Math.min(yMax, Math.max(0, -Math.log10(v.af))) : yMax;
     const y = plotTop + plotH - (negLog / yMax) * plotH;
     const col = getCategoryColor(v.category, palette);
     const isHigh = v.category === 'pathogenic' || v.category === 'likely_pathogenic' || v.category === 'plof';
@@ -657,21 +658,47 @@ export function parseGff3GeneModels(
 }
 
 /**
- * Exports filtered VisualVariant records to a valid VCF 4.3 file ready for bcftools / VEP / SnpEff.
+ * Exports filtered VisualVariant records to a valid VCF file ready for bcftools / VEP / SnpEff.
+ * When original `headerLines` and per-variant `rawLine` are present, exports losslessly —
+ * preserving all sample genotypes, ID, QUAL, FILTER, INFO, FORMAT, and multiallelic annotations.
  */
 export function exportVariantsToVcf(
   variants: VisualVariant[],
-  meta: { sourceUrl?: string; assembly?: string; contig?: string } = {}
+  meta: { sourceUrl?: string; assembly?: string; contig?: string; headerLines?: string[] } = {}
 ): string {
+  const hasLosslessRecords = variants.length > 0 && variants.every((v) => typeof v.rawLine === 'string' && v.rawLine.length > 0);
+  if (meta.headerLines && meta.headerLines.length > 0 && (hasLosslessRecords || variants.length === 0)) {
+    const metaLines: string[] = [];
+    let chromHeader: string | undefined;
+    for (const ln of meta.headerLines) {
+      if (ln.startsWith('#CHROM')) {
+        chromHeader = ln;
+      } else if (ln.startsWith('##')) {
+        metaLines.push(ln);
+      }
+    }
+    if (!metaLines.some((l) => l.startsWith('##fileformat='))) {
+      metaLines.unshift('##fileformat=VCFv4.3');
+    }
+    const safeSource = (meta.sourceUrl || '').replace(/[\r\n"]/g, '');
+    metaLines.push(`##vcffig_export=filtered_slice${safeSource ? ` source="${safeSource}"` : ''}`);
+    const out: string[] = [
+      ...metaLines,
+      chromHeader ?? '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO',
+      ...variants.map((v) => v.rawLine as string),
+    ];
+    return out.join('\n') + '\n';
+  }
+
   const lines: string[] = [
     '##fileformat=VCFv4.3',
-    `##source=ozl-vcf${meta.sourceUrl ? ` (${meta.sourceUrl})` : ''}`,
+    `##source=vcffig${meta.sourceUrl ? ` (${meta.sourceUrl})` : ''}`,
     ...(meta.assembly ? [`##reference=${meta.assembly}`] : []),
     '##INFO=<ID=AF,Number=A,Type=Float,Description="Allele frequency">',
     '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count">',
     '##INFO=<ID=AN,Number=1,Type=Integer,Description="Total allele number">',
     '##INFO=<ID=nhomalt,Number=A,Type=Integer,Description="Count of homozygous alternate individuals">',
-    '##INFO=<ID=OZL_CAT,Number=1,Type=String,Description="Impact category classified by @ozl/vcf-widgets">',
+    '##INFO=<ID=VCFFIG_CAT,Number=1,Type=String,Description="Impact category classified by @vcffig/vcf-core">',
     '##INFO=<ID=VEP_SUMMARY,Number=1,Type=String,Description="Primary VEP consequence summary">',
     '##INFO=<ID=CLNSIG,Number=1,Type=String,Description="ClinVar clinical significance">',
     '##INFO=<ID=GENEINFO,Number=1,Type=String,Description="Gene symbol and ID">',
@@ -682,16 +709,16 @@ export function exportVariantsToVcf(
 
   for (const v of variants) {
     const infoParts: string[] = [];
-    if (Number.isFinite(v.af)) infoParts.push(`AF=${v.af}`);
+    if (v.af !== undefined && Number.isFinite(v.af)) infoParts.push(`AF=${v.af}`);
     if (v.ac !== undefined) infoParts.push(`AC=${v.ac}`);
     if (v.an !== undefined) infoParts.push(`AN=${v.an}`);
     if (v.nhomalt !== undefined) infoParts.push(`nhomalt=${v.nhomalt}`);
-    infoParts.push(`OZL_CAT=${v.category}`);
+    infoParts.push(`VCFFIG_CAT=${v.category}`);
     if (v.vepSummary) infoParts.push(`VEP_SUMMARY=${cleanInfoVal(v.vepSummary)}`);
     if (v.clnsig) infoParts.push(`CLNSIG=${cleanInfoVal(v.clnsig)}`);
     if (v.geneInfo) infoParts.push(`GENEINFO=${cleanInfoVal(v.geneInfo)}`);
     const infoStr = infoParts.length > 0 ? infoParts.join(';') : '.';
-    lines.push(`${v.contig}\t${v.pos}\t.\t${v.ref || 'N'}\t${v.alt || '.'}\t.\t${v.filter || '.'}\t${infoStr}`);
+    lines.push(`${v.contig}\t${v.pos}\t${v.id || '.'}\t${v.ref || 'N'}\t${v.alt || '.'}\t.\t${v.filter || '.'}\t${infoStr}`);
   }
 
   return lines.join('\n') + '\n';

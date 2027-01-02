@@ -318,10 +318,10 @@
     <circle cx="305.87" cy="138.40" r="3.65" fill="#D55E00" stroke="#0F172A" stroke-width="1.05"/>
   </g>
   <g id="layer-labels">
-    <polyline points="152.73,133.95 152.73,89.00 152.73,86.90" fill="none" stroke="#D55E00" stroke-width="0.55" stroke-opacity="0.85"/>
-    <text x="152.73" y="85.50" font-size="5.8" font-weight="700" fill="#0F172A" text-anchor="middle">7,577,120 C&gt;A (n=3)</text>
     <polyline points="305.87,133.95 305.87,89.00 305.87,86.90" fill="none" stroke="#D55E00" stroke-width="0.55" stroke-opacity="0.85"/>
     <text x="305.87" y="85.50" font-size="5.8" font-weight="700" fill="#0F172A" text-anchor="middle">7,577,538 C&gt;T (n=3)</text>
+    <polyline points="152.73,133.95 152.73,89.00 152.73,86.90" fill="none" stroke="#D55E00" stroke-width="0.55" stroke-opacity="0.85"/>
+    <text x="152.73" y="85.50" font-size="5.8" font-weight="700" fill="#0F172A" text-anchor="middle">7,577,120 C&gt;A (n=3)</text>
     <polyline points="121.88,177.20 121.88,89.00 83.67,86.90" fill="none" stroke="#D55E00" stroke-width="0.55" stroke-opacity="0.85"/>
     <text x="83.67" y="85.50" font-size="5.8" font-weight="700" fill="#0F172A" text-anchor="middle">7,577,094 G&gt;C</text>
     <polyline points="334.35,91.80 334.35,80.00 334.35,77.90" fill="none" stroke="#D55E00" stroke-width="0.55" stroke-opacity="0.85"/>

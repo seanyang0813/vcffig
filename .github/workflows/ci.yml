@@ -36,6 +36,9 @@ jobs:
           test -s /tmp/ci_brca1.png
           ! grep -q "<clipPath" /tmp/ci_brca1.svg
 
+      - name: Run automated correctness & reference SVG tests
+        run: node --test tests/correctness.test.mjs
+
       - name: Build web app & assert zero WASM artifacts
         run: |
           npm --prefix web ci || npm --prefix web install

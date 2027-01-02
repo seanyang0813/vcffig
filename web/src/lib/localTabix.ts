@@ -48,6 +48,8 @@ export interface LocalTabixQueryResult {
   genotypesByIndex: Map<number, string[]>;
   indelCount: number;
   multiallelicCount: number;
+  truncated: boolean;
+  totalInWindow: number;
   bytesRead: number;
   sliceOps: number;
   elapsedMs: number;
@@ -93,6 +95,7 @@ export class LocalTabixVcfReader {
       if (ln.startsWith('##')) {
         inst.headerLines.push(ln);
       } else if (ln.startsWith('#CHROM')) {
+        inst.headerLines.push(ln);
         const cols = ln.split('\t');
         if (cols.length > 9) inst.sampleNames = cols.slice(9);
       }
@@ -134,15 +137,30 @@ export class LocalTabixVcfReader {
     const genotypesByIndex = new Map<number, string[]>();
     let indelCount = 0;
     let multiallelicCount = 0;
+    let truncated = false;
+    let totalInWindow = 0;
 
     await this.tabix.getLines(targetContig, Math.max(0, start - 1), end, (line: string) => {
       if (!line || line.charCodeAt(0) === 35) return;
-      if (variants.length >= maxVariants) return;
+      // Fast pos check before full parse when already truncated
+      if (variants.length >= maxVariants) {
+        const t1 = line.indexOf('\t');
+        const t2 = t1 !== -1 ? line.indexOf('\t', t1 + 1) : -1;
+        if (t1 !== -1 && t2 !== -1) {
+          const p = parseInt(line.slice(t1 + 1, t2), 10);
+          if (Number.isFinite(p) && p >= start && p <= end) {
+            totalInWindow++;
+            truncated = true;
+          }
+        }
+        return;
+      }
       const idx = variants.length;
       const captureGt = this.sampleNames.length > 0 && variants.length < 8000;
       const parsed = parseVcfLineToVisualVariant(line, idx, this.sampleNames, captureGt);
       if (!parsed) return;
       if (parsed.variant.pos < start || parsed.variant.pos > end) return;
+      totalInWindow++;
       if (parsed.isIndel) indelCount++;
       if (parsed.isMultiallelic) multiallelicCount++;
       if (parsed.gtRow) genotypesByIndex.set(idx, parsed.gtRow);
@@ -154,6 +172,8 @@ export class LocalTabixVcfReader {
       genotypesByIndex,
       indelCount,
       multiallelicCount,
+      truncated,
+      totalInWindow,
       bytesRead: this.vcfHandle.bytesRead + this.tbiHandle.bytesRead,
       sliceOps: this.vcfHandle.sliceOps + this.tbiHandle.sliceOps,
       elapsedMs: performance.now() - t0,

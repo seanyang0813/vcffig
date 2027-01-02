@@ -19,8 +19,10 @@ export {
 
 export {
   detectAssemblyFromHeader,
+  isTrustedHuggingFaceUrl,
   parseLocalVcfFile,
   parseVcfLineToVisualVariant,
+  type ContigSummary,
   type DetectedAssembly,
   type LocalVcfParseResult,
 } from './local-vcf.js';

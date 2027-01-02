@@ -22,8 +22,9 @@ function el<K extends keyof SVGElementTagNameMap>(
   return node;
 }
 
-function fmtAfShort(af: number): string {
-  if (!Number.isFinite(af) || af === 0) return '0';
+function fmtAfShort(af?: number): string {
+  if (af === undefined || !Number.isFinite(af)) return '—';
+  if (af === 0) return '0';
   return af < 0.001 ? af.toExponential(2) : af.toFixed(4);
 }
 
@@ -191,7 +192,7 @@ export function renderVariantLollipop(container: HTMLElement, opts: LollipopOpti
     const v = ordered[i];
     const x = padL + ((v.pos - regionStart) / span) * plotW;
     if (x < padL - 2 || x > padL + plotW + 2) continue;
-    const negLog = v.af > 0 ? Math.min(yMax, Math.max(0, -Math.log10(v.af))) : yMax;
+    const negLog = v.af !== undefined && v.af > 0 ? Math.min(yMax, Math.max(0, -Math.log10(v.af))) : yMax;
     const y = padT + plotH - (negLog / yMax) * plotH;
     const isHigh = v.category === 'pathogenic' || v.category === 'likely_pathogenic' || v.category === 'plof';
     const isSel = selectedPos !== undefined && selectedPos !== null && v.pos === selectedPos;

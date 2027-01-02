@@ -16,7 +16,7 @@ export interface VisualVariant {
   ref: string;
   alt: string;
   filter: string;
-  af: number;
+  af?: number;
   ac?: number;
   an?: number;
   nhomalt?: number;
@@ -34,12 +34,14 @@ export interface VisualVariant {
     NFE?: number;
     SAS?: number;
   };
+  /** Original raw VCF line preserved for lossless filtered .vcf export. */
+  rawLine?: string;
   category: ImpactCategory;
   color: string;
   label: string;
 }
 
-export type AfBucketId = 'all' | 'singleton' | 'ultra' | 'rare' | 'low' | 'common';
+export type AfBucketId = 'all' | 'missing' | 'singleton' | 'ultra' | 'rare' | 'low' | 'common';
 
 export const CATEGORY_META: Record<ImpactCategory, { label: string; color: string; order: number }> = {
   pathogenic: { label: 'Pathogenic', color: '#dc2626', order: 0 },
@@ -53,11 +55,12 @@ export const CATEGORY_META: Record<ImpactCategory, { label: string; color: strin
 };
 
 export const AF_BUCKETS: Array<{ id: Exclude<AfBucketId, 'all'>; label: string; shortLabel: string; test: (v: VisualVariant) => boolean }> = [
-  { id: 'singleton', label: 'AC=1 / AF=0', shortLabel: 'AC≤1', test: (v) => (v.ac !== undefined ? v.ac <= 1 : v.af === 0) },
-  { id: 'ultra', label: '< 0.01% (<1e-4)', shortLabel: '<1e-4', test: (v) => v.af > 0 && v.af < 1e-4 && (v.ac === undefined || v.ac > 1) },
-  { id: 'rare', label: '0.01%–0.1%', shortLabel: '1e-4–1e-3', test: (v) => v.af >= 1e-4 && v.af < 1e-3 },
-  { id: 'low', label: '0.1%–1%', shortLabel: '1e-3–1%', test: (v) => v.af >= 1e-3 && v.af < 0.01 },
-  { id: 'common', label: '≥ 1% (Common)', shortLabel: '≥1%', test: (v) => v.af >= 0.01 },
+  { id: 'missing', label: 'No AF / AC', shortLabel: 'No AF', test: (v) => v.af === undefined && v.ac === undefined },
+  { id: 'singleton', label: 'Singleton (AC≤1)', shortLabel: 'AC≤1', test: (v) => (v.ac !== undefined ? v.ac <= 1 : v.af === 0) },
+  { id: 'ultra', label: '< 0.01% (<1e-4)', shortLabel: '<1e-4', test: (v) => v.af !== undefined && v.af > 0 && v.af < 1e-4 && (v.ac === undefined || v.ac > 1) },
+  { id: 'rare', label: '0.01%–0.1%', shortLabel: '1e-4–1e-3', test: (v) => v.af !== undefined && v.af >= 1e-4 && v.af < 1e-3 && (v.ac === undefined || v.ac > 1) },
+  { id: 'low', label: '0.1%–1%', shortLabel: '1e-3–1%', test: (v) => v.af !== undefined && v.af >= 1e-3 && v.af < 0.01 && (v.ac === undefined || v.ac > 1) },
+  { id: 'common', label: '≥ 1% (Common)', shortLabel: '≥1%', test: (v) => v.af !== undefined && v.af >= 0.01 && (v.ac === undefined || v.ac > 1) },
 ];
 
 export function classifyVariant(clnsig?: string, vep?: string): ImpactCategory {
@@ -123,7 +126,7 @@ export function filterVisualVariants(
   const out: VisualVariant[] = [];
   for (let i = 0; i < variants.length; i++) {
     const v = variants[i];
-    if (passOnly && v.filter !== 'PASS' && v.filter !== '.') continue;
+    if (passOnly && v.filter !== 'PASS') continue;
     if (category !== 'all' && v.category !== category) continue;
     if (bucketDef && !bucketDef.test(v)) continue;
     if (q) {
@@ -265,7 +268,7 @@ export function exportVariantsToCsv(variants: VisualVariant[]): string {
       v.alt,
       v.filter,
       v.category,
-      v.af,
+      v.af !== undefined ? v.af : '',
       v.ac,
       v.an,
       v.nhomalt,
